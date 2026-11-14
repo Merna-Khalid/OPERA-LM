@@ -50,6 +50,14 @@ def arm_name(d, L, ratio, model='opera', suffix=''):
     return f"{ARM_PREFIX[model]}d{d}_L{L}_r{ratio:g}{suffix}"
 
 
+def opera_arm_suffix(args):
+    """--variant ann_sc4 -> '_ann_sc4': option tokens read by
+    repr_study.scale_arm (ann / scK / add); plan, run and fit must all pass
+    the same --variant to address the same arms."""
+    v = getattr(args, 'variant', '') or ''
+    return ('_' + v.strip('_')) if v else ''
+
+
 def tf_arm_suffix(args):
     """Distinguishes a qk_norm/attn_logit_cap re-run's arm names from an
     already-written, unfixed tfb_/tft_ entry in repr_summary.json -- so a
@@ -124,7 +132,7 @@ def plan(args):
     vocab_size = pm.get('vocab_size', 259) if model != 'opera' else 259
     units_per_byte = pm.get('units_per_byte', 1.0) or 1.0
     bench = load_bench(args.bench)
-    suffix = tf_arm_suffix(args) if model != 'opera' else ''
+    suffix = tf_arm_suffix(args) if model != 'opera' else opera_arm_suffix(args)
     rows, tot_h, tot_bytes = [], 0.0, 0
     for g in args.rungs:
         d, L = (int(x) for x in g.split('x'))
@@ -256,7 +264,7 @@ def fit(args):
               + (f"{sw:10.4f}" if sw is not None else f"{'-':>10s}"))
     # the width fit uses only the ladder's own ratio (runs at other
     # bytes/param, e.g. an iso-FLOP check, are listed but not fitted)
-    tag = f"_r{args.ratio:g}{tf_arm_suffix(args) if getattr(args, 'model', 'opera') != 'opera' else ''}"
+    tag = f"_r{args.ratio:g}{tf_arm_suffix(args) if getattr(args, 'model', 'opera') != 'opera' else opera_arm_suffix(args)}"
     excl = set(args.exclude or [])
     width = [p for p in pts if p['L'] == 2 and p['arm'].endswith(tag)
              and p['arm'] not in excl]
@@ -330,6 +338,10 @@ def main():
                         '(build_fineweb_tokens.py) for --model tf_tok')
     p.add_argument('--rungs', nargs='+', default=DEFAULT_RUNGS, help='dxL entries')
     p.add_argument('--ratio', type=float, default=20.0, help='training bytes per parameter')
+    p.add_argument('--variant', default='',
+                   help='OPERA only: option tokens appended to every arm name, '
+                        'e.g. ann_sc4 (annealed aux loss + 4-tap stream conv), '
+                        'add (additive residual at L=2); see repr_study.scale_arm')
     p.add_argument('--hours', type=float, default=0,
                    help='instead of --ratio: train each rung for this many '
                         'hours (steps from the benchmark), i.e. as many bytes '

@@ -372,9 +372,64 @@ for _n, _m in BIST.items():
 # LARGE-MODEL arms (Recall research §8c), registered on demand from the
 # name: fw_d{d}_L{L}[_suffix] = the gated-memory model at width d
 # (memory slots d / 4, as in every memory arm), L layers; L > 2 uses the
-# additive residual with GPT-2 init scaling. Trained on a packed pool
+# additive residual with GPT-2 init scaling. Suffix tokens (split on _)
+# switch on the options that gained at every depth in the 2026-11 depth
+# study: `ann` = aux loss annealed to 0 over the first half of training,
+# `scK` = K-tap causal depthwise conv on the stream (e.g. sc4), `add` =
+# additive residual at L = 2 as well. E.g. fw_d3072_L2_r20_ann_sc4.
+# Unknown tokens (r20, ...) are labels only. Trained on a packed pool
 # (--packed, e.g. FineWeb-Edu bytes) and tested on --test-pkl.
 LAYERS = {}
+
+
+# DEPTH, round 3 (2026-11): a depth comparison that can fail cleanly.
+# Every arm uses the SAME residual (additive + 1/sqrt(2L) init) and the
+# gated memory at d/4 slots, and the widths are parameter-matched to the
+# L=2 arm (4.87M: d512 x L2 = 4,873,225; d364 x L4 = 4,854,939; d300 x L6).
+# The earlier depth evidence compared an additive L4 against blend L2 on
+# one seed. '_ann': the non-final layers' loss weight ramps 0.5 -> 0 over
+# the first half of training (aux_anneal_frac=0.5; Al-Rfou et al. 2018) --
+# at L=4 the final layer otherwise carries 40% of the loss. Seeds: run
+# the bare name with --seed 42 and the _s43/_s44 names with --seed 43/44.
+_DP = dict(head_mode='stream', fold_impl='downsweep', use_metal=True,
+           hmem_decay='gated', resid_mode='add', resid_init_scale='auto')
+for _sfx in ('', '_s43', '_s44'):
+    for _nm, _d, _L, _extra in (
+            ('dp2_d512', 512, 2, {}),
+            ('dp2_d512_ann', 512, 2, dict(aux_anneal_frac=0.5)),
+            ('dp4_d364', 364, 4, {}),
+            ('dp4_d364_ann', 364, 4, dict(aux_anneal_frac=0.5)),
+            ('dp6_d300', 300, 6, {}),
+            ('dp6_d300_ann', 300, 6, dict(aux_anneal_frac=0.5)),
+            # arm E: causal depthwise conv (4 taps) on the stream at each layer
+            ('dp2_d512_ann_sc4', 512, 2, dict(aux_anneal_frac=0.5, stream_conv=4)),
+            ('dp4_d364_ann_sc4', 364, 4, dict(aux_anneal_frac=0.5, stream_conv=4)),
+            # depth at FIXED width vs width at the same parameters (9.48M):
+            ('dp4_d512_ann', 512, 4, dict(aux_anneal_frac=0.5)),
+            ('dp2_d720_ann', 720, 2, dict(aux_anneal_frac=0.5)),
+            # the same pair trained 3x longer (run with --steps 9000); distinct
+            # names so the 3000-step results are kept
+            ('dp4_d512_ann_9k', 512, 4, dict(aux_anneal_frac=0.5)),
+            ('dp2_d720_ann_9k', 720, 2, dict(aux_anneal_frac=0.5)),
+            # change of frame: the previous layer's update rotates each leaf
+            ('dp4_d364_ann_frl', 364, 4, dict(aux_anneal_frac=0.5, frame_mode='linear')),
+            ('dp4_d364_ann_frb', 364, 4, dict(aux_anneal_frac=0.5, frame_mode='block'))):
+        _n = _nm + _sfx
+        RECIPE[_n] = dict(optimizer='muon', muon_lr=0.02,
+                          muon_include='fusion_gate', muon_wd=0.01,
+                          hmem_nb=_d // 4, **_DP, **_extra)
+        ARMS[_n] = ('bytes', 1024, _d, _d // 4)
+        LAYERS[_n] = _L
+    # ROTATIONS: the b2m_hmem128_gated recipe with the per-block 3x3 maps
+    # frozen at init -- what the compiled CUDA ladder trained by accident.
+    # Compare with b2m_hmem128_gated / _s43 (same seeds, same steps).
+    _n = 'b2m_hmem128_gated_rotfrz' + _sfx
+    RECIPE[_n] = dict(optimizer='muon', muon_lr=0.02,
+                      muon_include='fusion_gate', muon_wd=0.01,
+                      head_mode='stream', fold_impl='downsweep',
+                      use_metal=True, hmem_nb=128, hmem_decay='gated',
+                      freeze_substr='rot_free')
+    ARMS[_n] = ('bytes', 1024, 512, 128)
 
 
 def scale_arm(name):
@@ -385,13 +440,37 @@ def scale_arm(name):
     d, L = int(m[1]), int(m[2])
     kw = dict(head_mode='stream', fold_impl='downsweep', use_metal=True,
               hmem_nb=d // 4, hmem_decay='gated')
-    if L > 2:
+    toks = name.split('_')[3:]
+    if L > 2 or 'add' in toks:
         kw.update(resid_mode='add', resid_init_scale='auto')
+    train_kw = {}
+    for t in toks:
+        if re.fullmatch(r'sc[1-8]', t):
+            kw['stream_conv'] = int(t[2:])
+        elif t == 'ann':
+            train_kw['aux_anneal_frac'] = 0.5
     ARCH[name] = kw
     RECIPE[name] = dict(optimizer='muon', muon_lr=0.02,
-                        muon_include='fusion_gate', muon_wd=0.01, **kw)
+                        muon_include='fusion_gate', muon_wd=0.01,
+                        **kw, **train_kw)
     ARMS[name] = ('bytes', 1024, d, d // 4)
     LAYERS[name] = L
+
+
+def write_summary_row(path, name, row):
+    """Write ONE arm's row: re-read the file right before writing and replace
+    only that row, then write-then-rename. The old code dumped a copy read
+    when the run started, so any row another session added during a
+    multi-day run was silently dropped."""
+    cur = {}
+    if os.path.exists(path):
+        with open(path) as f:
+            cur = json.load(f)
+    cur[name] = row
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(cur, f, indent=2)
+    os.replace(tmp, path)
 
 
 def load_corpus(repr_mode, T, max_articles):
@@ -481,8 +560,7 @@ def main():
                                                args.test_pkl),
                                args.device, T_back)
                 summary[name]['pool_eval'] = pe
-                with open(summary_path, 'w') as f:
-                    json.dump(summary, f, indent=2)
+                write_summary_row(summary_path, name, summary[name])
                 print(f"  [{name}] pool eval BPB (backfilled): " +
                       "  ".join(f"{k} {v:.4f}" for k, v in pe.items()))
             else:
@@ -576,15 +654,13 @@ def main():
             'packed': args.packed, 'layers': layers,
             'test_pkl': args.test_pkl,
         }
-        with open(summary_path, 'w') as f:
-            json.dump(summary, f, indent=2)
+        write_summary_row(summary_path, name, summary[name])
         if args.pool_test:
             from eval_pool import score_arm, test_sets
             pe = score_arm(name, test_sets(args.pool_test, T, args.test_pkl),
                            args.device, T)
             summary[name]['pool_eval'] = pe
-            with open(summary_path, 'w') as f:
-                json.dump(summary, f, indent=2)
+            write_summary_row(summary_path, name, summary[name])
             print(f"  [{name}] pool eval BPB: " +
                   "  ".join(f"{k} {v:.4f}" for k, v in pe.items()))
         print(f"  [{name}] PPL/unit {ppl:.2f}  nats/unit {nats:.4f}  "
