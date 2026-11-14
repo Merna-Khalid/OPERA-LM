@@ -971,6 +971,59 @@ def test_hmem_decay():
     assert 7 < hl.min() < 9 and 4000 < hl.max() < 4200
 
 
+def test_stream_conv():
+    # stream_conv: zero-init taps -> same model as without; with live taps:
+    # causal, decoder-exact, taps on AdamW; on MPS the Metal conv equals
+    # the reference conv (loss and gradients).
+    from .muon import split_muon_params
+    from .hmem_kernel import causal_dwconv, causal_dwconv_reference
+    base = dict(vocab_size=101, d=64, nb=16, num_layers=2, pe_mode='none',
+                rot_mode='free', head_mode='stream', fold_impl='downsweep',
+                hmem_nb=16, hmem_decay='gated', resid_mode='add')
+    torch.manual_seed(5)
+    m0 = OperaSpinorFenwickTree(**base)
+    torch.manual_seed(5)
+    mc = OperaSpinorFenwickTree(**base, stream_conv=4)
+    for mm in (m0, mc):
+        mm.eval()
+    tok = torch.randint(1, 101, (2, 29))
+    ln = torch.tensor([29, 29])
+    with torch.no_grad():
+        e0 = max((x - y).abs().max().item() for x, y in
+                 zip(m0(tok, ln).logits, mc(tok, ln).logits))
+        for c in mc.stream_conv_w:
+            c.normal_(0, 0.3)
+        a = mc(tok, ln).logits[-1]
+        tok2 = tok.clone()
+        tok2[:, 15:] = torch.randint(1, 101, (2, 14))
+        b = mc(tok2, ln).logits[-1]
+        caus = (a[:, :15] - b[:, :15]).abs().max().item()
+        live = (a[:, 15:] - b[:, 15:]).abs().max().item()
+        t1 = torch.randint(1, 100, (1, 33))
+        full = mc(t1, torch.tensor([33]), head_last_only=True).logits[-1][0]
+        dec = OperaDecoder(mc)
+        inc = torch.stack([dec.append(int(t)) for t in t1[0]])
+        derr = (full - inc).abs().max().item()
+    mu, ad = split_muon_params(mc)
+    assert not any('stream_conv' in n for n, _ in mu)
+    merr = 0.0
+    if torch.backends.mps.is_available():
+        y = torch.randn(2, 37, 64, device='mps', requires_grad=True)
+        w = (0.3 * torch.randn(64, 4, device='mps')).requires_grad_()
+        g = torch.randn(2, 37, 64, device='mps')
+        outs = []
+        for fn in (causal_dwconv_reference, causal_dwconv):
+            o = fn(y, w)
+            gy, gw = torch.autograd.grad((o * g).sum(), (y, w))
+            outs.append((o.detach().cpu(), gy.cpu(), gw.cpu()))
+        merr = max(((p - q).abs().max() / p.abs().max()).item()
+                   for p, q in zip(*outs))
+    print(f"  stream_conv: zero taps == no conv (err {e0:.1e}); live taps: causality "
+          f"{caus:.0e} (future changes output {live:.2f}), decoder err {derr:.1e}; "
+          f"metal vs reference {merr:.1e}; taps on AdamW")
+    assert e0 < 1e-5 and caus == 0 and live > 0 and derr < 1e-4 and merr < 1e-3
+
+
 def test_hmem_conv():
     # hmem_conv: zero-init taps -> same model as without (float-level);
     # with live taps: causal, decoder-exact, taps on AdamW; on MPS the
@@ -3872,6 +3925,7 @@ _ARMS = [
     test_hmem_decay,
     test_hmem_kernel,
     test_hmem_conv,
+    test_stream_conv,
     test_samuon,
     test_fold_bistable,
     test_fold_relax,

@@ -90,6 +90,12 @@ class OperaDecoder:
             raise NotImplementedError(
                 "fold_grade (scale-graded readout) is not supported by "
                 "OperaDecoder yet")
+        if (getattr(model, 'frame_gain', None) is not None
+                or getattr(model, 'hmem_chain', False)):
+            # experimental training-only options: this decoder does not
+            # implement them and would silently decode a different function
+            raise NotImplementedError(
+                "frame_mode / hmem_chain are not supported by OperaDecoder")
         self.model = model
         self.device = (device if device is not None
                        else next(model.parameters()).device)
@@ -137,6 +143,10 @@ class OperaDecoder:
                                if getattr(self.model, 'hmem_conv', 0) else None)
         else:
             self.hmem_M = self.hmem_kprev = None
+        # stream_conv: the last K stream inputs of each layer (row 0 = newest)
+        self.sconv_hist = ([None] * L
+                           if getattr(self.model, 'stream_conv_w', None) is not None
+                           else None)
         # T1.4: per-layer delta-rule memory state M (fp32, as in the
         # batched path). None when the arm is off.
         if getattr(self.model, 'mem_mode', 'none') == 'delta':
@@ -194,6 +204,19 @@ class OperaDecoder:
         for l in range(m.num_layers):
             R_L, R_R, R_O = self.rots[l]
             pend, count, last_raw = self.pend[l], self.count[l], self.last_raw[l]
+
+            # stream_conv: causal depthwise conv on the layer's stream
+            # input, x_t + sum_j w[:, j] * x_{t-j} (fp32 inside) -- one row
+            # of hmem_kernel.causal_dwconv_reference.
+            if self.sconv_hist is not None:
+                w = m.stream_conv_w[l].float()                    # [d, K]
+                K = w.shape[1]
+                h = self.sconv_hist[l]
+                if h is None:
+                    h = x.new_zeros(K, x.shape[-1], dtype=torch.float32)
+                h = torch.cat([x.float().unsqueeze(0), h[:K - 1]], 0)
+                self.sconv_hist[l] = h
+                x = (x.float() + (h * w.t()).sum(0)).to(x.dtype)
 
             # The layer's leaf: the stream, pre-normed (resid_mode='add')
             # and lifted to tree width (state_mult) -- as in forward().
@@ -373,7 +396,8 @@ class OperaDecoder:
             for levels in per_layer:
                 n += sum(x.numel() for x in levels if x is not None)
         for per_layer in (self.hmem_M, self.hmem_kprev, self.mem,
-                          getattr(self, 'hmem_yhist', None)):
+                          getattr(self, 'hmem_yhist', None),
+                          getattr(self, 'sconv_hist', None)):
             if per_layer is not None:
                 n += sum(x.numel() for x in per_layer if x is not None)
         return n
