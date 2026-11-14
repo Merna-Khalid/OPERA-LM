@@ -645,6 +645,56 @@ def _test():
               f"fwd err {e5:.2e}; bwd err {e6:.2e}")
         assert e5 < 1e-4 and e6 < 1e-3
 
+        # (3c) ALL SIX gradients on the GPU, eager and under torch.compile.
+        # (3)/(3b) never check dR_L/dR_R, which are built from the
+        # backward kernel's dv0/dv1 buffers -- exactly the buffers the
+        # compiled autograd.Function path lost (rot_free got a zero
+        # gradient on the A100 while the loss matched, Recall research
+        # 8e). Compiled, the plain-Function path is KNOWN to fail this;
+        # it is reported as a warning there and asserted only for the
+        # custom-op path (OPERA_TRITON_CUSTOM_OP=1).
+        def _six(fn):
+            torch.manual_seed(1)
+            leaves = [torch.randn(N, nb, 4, device='cuda'),
+                      torch.randn(N, nb, 4, device='cuda'),
+                      RL32.clone(), RR32.clone(), R_O_free.clone(),
+                      torch.rand(N, 3, nb, device='cuda')]
+            leaves = [t.detach().requires_grad_(True) for t in leaves]
+            (fn(*leaves) * 1.1).sum().backward()
+            cpu = [t.detach().cpu().requires_grad_(True) for t in leaves]
+            (_node_fwd_reference(*cpu) * 1.1).sum().backward()
+            names = ('h_l', 'h_r', 'R_L', 'R_R', 'R_O', 'g')
+            rel = {}
+            for nm, a, b in zip(names, leaves, cpu):
+                ga = (torch.zeros_like(b.grad) if a.grad is None
+                      else a.grad.cpu())
+                rel[nm] = ((ga - b.grad).norm()
+                           / b.grad.norm().clamp_min(1e-30)).item()
+            return rel
+
+        rel_e = _six(fused_node_triton)
+        print("  (3c) eager, rel grad err: "
+              + " ".join(f"{k} {v:.1e}" for k, v in rel_e.items()))
+        assert max(rel_e.values()) < 1e-3
+        try:
+            rel_c = _six(torch.compile(
+                lambda *a: fused_node_triton(*a), dynamic=False))
+        except Exception as e:                        # pragma: no cover
+            rel_c = None
+            print(f"  (3c) compiled: SKIPPED ({type(e).__name__}: "
+                  f"{str(e)[:100]})")
+        if rel_c is not None:
+            print("  (3c) compiled, rel grad err: "
+                  + " ".join(f"{k} {v:.1e}" for k, v in rel_c.items()))
+            if _USE_CUSTOM_OP:
+                assert max(rel_c.values()) < 1e-3, \
+                    "custom-op path loses gradients under torch.compile"
+            elif max(rel_c.values()) > 1e-3:
+                print("  (3c) WARNING: under torch.compile this path drops "
+                      "gradients (rel err 1.0 = exactly zero). Training "
+                      "compiled with it leaves those parameters frozen; "
+                      "set OPERA_TRITON_CUSTOM_OP=1.")
+
         # activation
         xc = torch.randn(4096, device='cuda', requires_grad=True)
         yc = fused_act_triton(xc)

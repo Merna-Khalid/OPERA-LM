@@ -245,6 +245,13 @@ class FusedCompose(torch.autograd.Function):
 def fused_compose(h_l, h_r, R_L, R_R):
     """h_l, h_r: [N, nb, 4]; R_L, R_R: [nb, 3, 3] ->
     p0, p1, geo: [N, nb, 4] each (scalar in channel 0)."""
+    # The v1 kernel is fp32-only: any other buffer would be read at the
+    # wrong element width (garbage + out-of-bounds).
+    if h_l.device.type == 'mps' and (h_l.dtype != torch.float32
+                                     or h_r.dtype != torch.float32):
+        h_l, h_r = h_l.float(), h_r.float()
+    if h_l.device.type == 'mps':
+        R_L, R_R = R_L.float(), R_R.float()
     return FusedCompose.apply(h_l, h_r, R_L, R_R)
 
 
@@ -586,13 +593,27 @@ class FusedAct(torch.autograd.Function):
         return gy * (1.0 - th * th + 0.1)
 
 
+_KERNEL_DTYPES = (torch.float32, torch.float16)
+
+
 def fused_act(x):
+    # The kernels exist for fp32 and fp16 only. A bf16 (or fp64) buffer
+    # would be read at the wrong element width -- NaN + out-of-bounds
+    # reads (measured: bf16 states under MPS autocast with state_mult=2).
+    # Compute those in fp32; autograd carries the cast.
+    if x.dtype not in _KERNEL_DTYPES and x.device.type == 'mps':
+        x = x.float()
     return FusedAct.apply(x)
 
 
 def fused_node(h_l, h_r, R_L, R_R, R_O, g):
     """Full compose node pre-norm. h_*: [N, nb, 4]; R_*: [nb, 3, 3];
     g: [N, 3, nb] (post-sigmoid gates). Returns [N, nb, 4]."""
+    # Same dtype guard as fused_act; the two children must also share one
+    # dtype (the kernel reads both through the same element type).
+    if h_l.device.type == 'mps' and (h_l.dtype not in _KERNEL_DTYPES
+                                     or h_r.dtype != h_l.dtype):
+        h_l, h_r = h_l.float(), h_r.float()
     return FusedNode.apply(h_l, h_r, R_L, R_R, R_O, g)
 
 # ---------------------------------------------------------------------------
@@ -814,6 +835,36 @@ def _test():
         assert max(e_act, e_node, e_cmp, e_gact, e_gnode) < 1e-3
     else:
         print("  (6c) SKIPPED: non-contiguous check runs on your Mac")
+
+    # (6d) bf16 inputs: the kernels have fp32 and fp16 variants only, so
+    # a bf16 buffer used to be read at fp32 width (NaN + out-of-bounds;
+    # reached in training by state_mult=2 under MPS bf16 autocast). The
+    # wrappers now compute those in fp32.
+    if metal_available():
+        hl_b = torch.randn(N, nb, 4, device='mps')
+        hr_b = torch.randn(N, nb, 4, device='mps')
+        g_b = torch.rand(N, 3, nb, device='mps')
+        x_b = torch.randn(4096, device='mps')
+        Rb = [r.float().to('mps') for r in (R_L, R_R, R_L)]
+        bf = torch.bfloat16
+        ref_n = _node_fwd_reference(hl_b.to(bf).float(), hr_b.to(bf).float(),
+                                    *Rb, g_b.to(bf).float())
+        out_n = fused_node(hl_b.to(bf), hr_b.to(bf), *Rb, g_b.to(bf))
+        # mixed child dtypes (one bf16, one fp32) must also be safe
+        out_mix = fused_node(hl_b.to(bf), hr_b.to(bf).float(), *Rb, g_b.to(bf))
+        xb = x_b.to(bf).requires_grad_(True)
+        out_a = fused_act(xb)
+        out_a.sum().backward()
+        xr = x_b.to(bf).float()
+        e_bn = max((out_n.float() - ref_n).abs().max().item(),
+                   (out_mix.float() - ref_n).abs().max().item())
+        e_ba = (out_a.float() - (torch.tanh(xr) + 0.1 * xr)).abs().max().item()
+        e_bg = (xb.grad.float() - (1.0 - torch.tanh(xr) ** 2 + 0.1)).abs().max().item()
+        print(f"  (6d) bf16 inputs: node {e_bn:.2e}, act {e_ba:.2e}, "
+              f"act grad {e_bg:.2e}")
+        assert max(e_bn, e_ba) < 1e-4 and e_bg < 2e-2   # grad returns in bf16
+    else:
+        print("  (6d) SKIPPED: bf16 check runs on your Mac")
 
     # (7) V3: fused act fwd/bwd vs eager
     x = torch.randn(500, dtype=torch.float64, requires_grad=True)
