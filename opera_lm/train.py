@@ -396,12 +396,13 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
           level_cond_rank=0,
           head_mode='fold', resid_mode='blend', fold_gate='shared',
           fold_h0=False, state_mult=1, aux_weight=0.5,
+          aux_anneal_frac=0.0, freeze_substr='',
           state_tie=False, node_mix_rank=0,
           fold_innov_rank=0, tree_disent_rank=0, fold_impl='compact',
           lowrank_gain=False, fold_dir='left',
           future_bag=None, future_weight=0.1,
           far_weight=0.0, far_n=8, far_d=100, byte_dropout=0.0,
-          mask_id=2, resid_init_scale=None, hmem_nb=0, hmem_decay='none', hmem_conv=0,
+          mask_id=2, resid_init_scale=None, hmem_nb=0, hmem_decay='none', hmem_conv=0, stream_conv=0, frame_mode='none',
           samuon_gamma=1.0, samuon_warmup_frac=0.3,
           packed_data=None, ddp=False,
           muon_fresh_substr='', muon_fresh_warmup=0,
@@ -537,6 +538,8 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
     if fold_h0: tag.append('h0')
     if state_mult != 1: tag.append(f'sx{state_mult}')
     if aux_weight != 0.5: tag.append(f'auxw{aux_weight:g}')
+    if aux_anneal_frac: tag.append(f'auxann{aux_anneal_frac:g}')
+    if freeze_substr: tag.append('frz-' + freeze_substr.replace(',', '+'))
     if state_tie: tag.append('tie-state')
     if node_mix_rank: tag.append(f'nmix{node_mix_rank}')
     if fold_innov_rank: tag.append(f'innov{fold_innov_rank}')
@@ -552,6 +555,8 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
     if hmem_nb: tag.append(f'hmem{hmem_nb}')
     if hmem_decay != 'none': tag.append(f'hdecay-{hmem_decay}')
     if hmem_conv: tag.append(f'hconv{hmem_conv}')
+    if stream_conv: tag.append(f'sconv{stream_conv}')
+    if frame_mode != 'none': tag.append(f'frame-{frame_mode}')
     assert samuon_gamma == 1.0 or optimizer == 'muon', \
         "samuon_gamma reshapes Muon's update; it needs optimizer='muon'"
     if samuon_gamma != 1.0:
@@ -660,7 +665,8 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
                                    resid_init_scale=resid_init_scale,
                                    hmem_nb=hmem_nb,
                                    hmem_decay=hmem_decay,
-                                   hmem_conv=hmem_conv
+                                   hmem_conv=hmem_conv, stream_conv=stream_conv,
+                                   frame_mode=frame_mode
                                    ).to(torch_device)
     npar = count_params(model)
     if is_main:
@@ -780,6 +786,24 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
         from .muon import Muon, LOMuon, split_muon_params
         include = tuple(s for s in muon_include.split(',') if s)
         muon_np, adam_np = split_muon_params(model, include)
+        # freeze_substr (ablation, off by default): parameters whose name
+        # contains one of these comma-separated substrings stay at their
+        # initialization -- no gradient, no update, no weight decay.
+        # 'rot_free' reproduces on purpose what the compiled CUDA ladder
+        # did by accident (Recall research 8e), so the value of the
+        # learned 3x3 maps can be measured.
+        frz = tuple(x for x in freeze_substr.split(',') if x)
+        if frz:
+            hit = [n for n, _ in muon_np + adam_np
+                   if any(x in n for x in frz)]
+            assert hit, f'freeze_substr {freeze_substr!r} matches nothing'
+            for n, q in muon_np + adam_np:
+                if n in hit:
+                    q.requires_grad_(False)
+            muon_np = [(n, q) for n, q in muon_np if n not in hit]
+            adam_np = [(n, q) for n, q in adam_np if n not in hit]
+            if is_main:
+                print(f'  FROZEN at init: {hit}', flush=True)
         # muon_fresh_substr/muon_fresh_warmup (Recall research §8f, OFF by
         # default): a linear-ramp LR group for Muon-routed params whose
         # gradient has just started flowing after being structurally zero
@@ -970,6 +994,16 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
     nan_run = 0              # consecutive non-finite losses (abort at 25)
     last_loss_finite = True  # gates checkpointing (see guard comment below)
     for step in range(start_step, steps):
+        # aux_anneal_frac=f>0: the non-final layers' loss weight ramps
+        # linearly aux_weight -> 0 over the first f*steps (Al-Rfou et
+        # al. 2018: intermediate-layer losses help early, and are
+        # dropped by mid-training so later layers stop being paid to
+        # be finished predictors). A pure function of step (exact
+        # resume); 0 = constant aux_weight, bitwise incumbent.
+        aux_w = aux_weight
+        if aux_anneal_frac > 0:
+            aux_w = aux_weight * max(
+                0.0, 1.0 - step / max(1.0, aux_anneal_frac * steps))
         lr = get_lr(step, warmup, steps, max_lr, schedule=lr_schedule,
                     wsd_decay_frac=wsd_decay_frac)
         for g in opt.param_groups:
@@ -1051,7 +1085,7 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
                 out = model_c(inp_ids, lengths, return_levels=True,
                               return_states=bool(future_bag))
                 loss, _, _ = lm_loss(out.logits, token_ids, lengths,
-                                     aux_weight=aux_weight,
+                                     aux_weight=aux_w,
                                      target_weights=tw)
                 loss = loss + msup_weight * msup_loss(
                     model, out.levels, token_ids, lengths, aux_frac=aux_frac)
@@ -1080,7 +1114,7 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
                 head_model = model if ddp else model_c
                 loss, _, _ = train_lm_loss(
                     head_model, states, token_ids, lengths,
-                    aux_weight=aux_weight,
+                    aux_weight=aux_w,
                     aux_frac=aux_frac, final_logits=all_logits[0],
                     target_weights=tw)
                 if future_bag:
@@ -1291,6 +1325,8 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
         'head_mode': head_mode, 'resid_mode': resid_mode,
         'fold_gate': fold_gate, 'fold_h0': bool(fold_h0),
         'state_mult': state_mult, 'aux_weight': aux_weight,
+        'aux_anneal_frac': aux_anneal_frac,
+        'freeze_substr': freeze_substr,
         'state_tie': bool(state_tie), 'node_mix_rank': node_mix_rank,
         'fold_innov_rank': fold_innov_rank,
         'tree_disent_rank': tree_disent_rank, 'fold_impl': fold_impl,
@@ -1300,7 +1336,7 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
         'far_weight': far_weight, 'far_n': far_n, 'far_d': far_d,
         'byte_dropout': byte_dropout,
         'resid_init_scale': resid_init_scale, 'hmem_nb': hmem_nb,
-        'hmem_decay': hmem_decay, 'hmem_conv': hmem_conv,
+        'hmem_decay': hmem_decay, 'hmem_conv': hmem_conv, 'stream_conv': stream_conv, 'frame_mode': frame_mode,
         'samuon_gamma': samuon_gamma,
         'samuon_warmup_frac': samuon_warmup_frac,
         'vocab_size': actual_vocab_size, 'max_len': max_len,
