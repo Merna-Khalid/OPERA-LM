@@ -462,7 +462,8 @@ class OperaSpinorFenwickTree(nn.Module):
                  node_mix_rank=0, fold_innov_rank=0, tree_disent_rank=0,
                  fold_impl='compact', lowrank_gain=False, fold_dir='left',
                  future_bag=None, resid_init_scale=None, hmem_nb=0,
-                 hmem_decay='none', hmem_conv=0):
+                 hmem_decay='none', hmem_conv=0, hmem_chain=False,
+                 stream_conv=0, frame_mode='none'):
         super().__init__()
         assert d == 4 * nb, f"d must equal 4*nb (got d={d}, nb={nb})"
         # STREAM / TREE-WIDTH ARMS (architecture review 2026-09-24; draft
@@ -1035,6 +1036,37 @@ class OperaSpinorFenwickTree(nn.Module):
         #   taps (AdamW) -> identical to the memory without it at init.
         assert hmem_conv >= 0 and (hmem_conv == 0 or hmem_nb > 0)
         self.hmem_conv = int(hmem_conv)
+        # hmem_chain (EXPERIMENTAL, off by default; training/eval forward
+        # only, PyTorch path): make memory reads composable across layers
+        # BY CONSTRUCTION. (1) one memory, written at layer 0 from the
+        # token stream, read by every layer with layer 0's key projection;
+        # (2) the stored value is the token's own raw key code, so a read
+        # returns (a noisy copy of) the KEY of the retrieved token;
+        # (3) layer l>0 adds the previous layer's read to its key input:
+        # k_l = normalize(K x_l + gain_l * r_{l-1}/rms). A second read can
+        # then follow key -> token -> token without learning an alignment
+        # between 'token as input' and 'token as retrieved'.
+        self.hmem_chain = bool(hmem_chain)
+        # stream_conv=K>0 (also in OperaDecoder; see selftest): a
+        # causal depthwise convolution on the residual stream at the
+        # START of every layer: x[t] += sum_{j<K} w[c,j] x[t-j]. Fixed
+        # per-channel taps (content-independent, not attention), zero-
+        # init -> the incumbent at init; routed to AdamW by name.
+        self.stream_conv = int(stream_conv)
+        # frame_mode (EXPERIMENTAL; training/eval forward only): CHANGE OF
+        # FRAME. From layer 2 on, every leaf entering the tree is left-
+        # multiplied, block by block, by a unit rotor computed from the
+        # PREVIOUS layer's update at that position:
+        #   q = normalize(1 + gain * b),  leaf <- q (x) leaf
+        # so the context decides HOW a token is folded, not what is
+        # folded. An isometry per block; gain = 0 at init -> incumbent.
+        #   'linear': b = W_l(update / rms)        (d -> 3*nb matrix)
+        #   'block' : b = the update's own bivector part in each block
+        #             (no matrix; one gain per block)
+        assert frame_mode in ('none', 'linear', 'block')
+        self.frame_mode = frame_mode
+        self._frame_ctx = None
+        self._hmem_prev = None
         if resid_mode == 'blend':
             self.blend_gate = nn.ModuleList([
                 nn.Sequential(nn.Linear(d_model, d_model // 4), nn.GELU(),
@@ -1675,6 +1707,9 @@ class OperaSpinorFenwickTree(nn.Module):
                 [nn.LayerNorm(D) for _ in range(num_layers)])
             self.hmem_gain = nn.ParameterList(
                 [nn.Parameter(torch.zeros(())) for _ in range(num_layers)])
+            self.hmem_chain_gain = (nn.ParameterList(
+                [nn.Parameter(torch.ones(())) for _ in range(num_layers)])
+                if self.hmem_chain else None)
             # decay: deterministic init (no RNG): half-lives 8..4096 bytes
             n = self.hmem_nb
             hl = 8.0 * (512.0 ** (torch.arange(n, dtype=torch.float32)
@@ -1706,6 +1741,24 @@ class OperaSpinorFenwickTree(nn.Module):
                  for _ in range(num_layers)])
         else:
             self.hmem_conv_w = None
+        # frame parameters: created after every incumbent module, so all
+        # other parameters keep the incumbent's init at the same seed.
+        if self.frame_mode != 'none':
+            assert self.tree_in is None, 'frame_mode needs state_mult=1'
+            _fnb = d_model // 4
+            self.frame_proj = (nn.ModuleList(
+                [nn.Linear(d_model, 3 * _fnb, bias=False)
+                 for _ in range(num_layers - 1)])
+                if self.frame_mode == 'linear' else None)
+            self.frame_gain = nn.ParameterList(
+                [nn.Parameter(torch.zeros(_fnb))
+                 for _ in range(num_layers - 1)])
+        else:
+            self.frame_proj = self.frame_gain = None
+        # created after everything else (RNG-free zeros)
+        self.stream_conv_w = (nn.ParameterList(
+            [nn.Parameter(torch.zeros(d_model, self.stream_conv))
+             for _ in range(num_layers)]) if self.stream_conv else None)
 
     def apply_head(self, h):
         logits = self.head(h)
@@ -2040,6 +2093,23 @@ class OperaSpinorFenwickTree(nn.Module):
         yf = y_hist.float()
         return (yf[0] + (c.t() * yf).sum(0)).to(y_hist.dtype)
 
+    def _reframe(self, x, ctx, layer_idx):
+        """Left-multiply each block of the leaves x [B, T, d] by a unit
+        rotor set by the previous layer's update ctx [B, T, d]."""
+        nb = x.shape[-1] // 4
+        c = ctx.float()
+        c = c / c.pow(2).mean(-1, keepdim=True).add(1e-6).sqrt()
+        if self.frame_proj is not None:
+            b = self.frame_proj[layer_idx - 1](c.to(ctx.dtype)).float()
+            b = b.reshape(*x.shape[:-1], nb, 3)
+        else:
+            b = c.reshape(*x.shape[:-1], nb, 4)[..., 1:]
+        b = b * self.frame_gain[layer_idx - 1].float()[:, None]
+        q = torch.cat([torch.ones_like(b[..., :1]), b], -1)
+        q = q / q.norm(dim=-1, keepdim=True)
+        xb = x.float().reshape(*x.shape[:-1], nb, 4)
+        return quat_mul(q, xb).reshape(x.shape).to(x.dtype)
+
     def _hmem_out(self, r, layer_idx, dtype):
         """Retrieved quaternions r [.., n, 4] -> readout contribution."""
         r = self.hmem_norm[layer_idx](r.reshape(*r.shape[:-2], -1))
@@ -2050,6 +2120,34 @@ class OperaSpinorFenwickTree(nn.Module):
         """Quaternion holographic memory over the whole sequence, causal.
         x: [B, T, d_model]. M_t = sum_{i<=t} w_i key_{i-1} (x) value_i;
         read r_t = conj(key_t) (x) M_t. fp32 inside (running sums)."""
+        if self.hmem_chain:
+            n = self.hmem_nb
+            kraw = self.hmem_k[0](x).float().reshape(*x.shape[:-1], n, 4)
+            if layer_idx == 0:
+                # ONE memory, written once from the token stream; deeper
+                # layers only issue new read keys against it.
+                w = torch.sigmoid(self.hmem_write_gate[0](x).float())
+                kw = F.normalize(kraw, dim=-1)
+                kprev = torch.cat([torch.zeros_like(kw[:, :1]), kw[:, :-1]], 1)
+                bind = quat_mul(kprev, kw) * w.unsqueeze(-1)
+                if self.hmem_decay == 'none':
+                    M = bind.cumsum(1)
+                else:
+                    a = self._hmem_lambda(x, 0)
+                    if a.dim() == 1:
+                        a = a.expand(bind.shape[:3])
+                    M = _decay_scan(a.unsqueeze(-1), bind)
+                self._hmem_M = M
+                kin = kraw
+            else:
+                M = self._hmem_M
+                rp = self._hmem_prev
+                rp = rp / rp.pow(2).mean((-1, -2), keepdim=True).add(1e-6).sqrt()
+                kin = kraw + self.hmem_chain_gain[layer_idx].float() * rp
+            k = F.normalize(kin, dim=-1)
+            r = quat_mul_conj_a(k, M)
+            self._hmem_prev = r
+            return self._hmem_out(r, layer_idx, x.dtype)
         if (self.use_metal and x.device.type == 'mps') or self.hmem_conv:
             # fused Metal kernel (opera_lm/hmem_kernel.py, hmem_fused): one
             # GEMM for keys / values / write gate / forget gate, then the
@@ -3289,6 +3387,8 @@ class OperaSpinorFenwickTree(nn.Module):
                 x = self.tree_in_norm[layer_idx](x)
             if self.tree_in is not None:
                 x = self.tree_in[layer_idx](x)
+            if self.frame_gain is not None and layer_idx > 0:
+                x = self._reframe(x, self._frame_ctx, layer_idx)
             if self.fold_mode == 'scan':
                 # no tree: levels/locks/energies are empty (msup/tree-
                 # inspection/energy-diagnostic N/A)
@@ -3309,6 +3409,9 @@ class OperaSpinorFenwickTree(nn.Module):
 
         current = states
         for layer_idx in range(self.num_layers):
+            if self.stream_conv_w is not None:
+                from .hmem_kernel import causal_dwconv
+                current = causal_dwconv(current, self.stream_conv_w[layer_idx])
             if self.grad_checkpoint == 'layer' and self.training:
                 from torch.utils.checkpoint import checkpoint
                 assert not (return_tree or return_levels or return_energy), \
@@ -3337,6 +3440,8 @@ class OperaSpinorFenwickTree(nn.Module):
                 per_layer_prefix.append(prefix)
                 break
             mixed = self.cross_mlp[layer_idx](prefix)
+            if self.frame_gain is not None:
+                self._frame_ctx = mixed
             if self.dropout > 0:
                 mixed = F.dropout(mixed, p=self.dropout, training=self.training)
             if self.resid_mode == 'add':

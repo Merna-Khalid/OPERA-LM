@@ -467,13 +467,17 @@ def _get_libc(dtype):
 
 
 def causal_dwconv_reference(y, w):
-    """y [B, T, C], w [C, K] -> y + causal depthwise conv (fp32 inside)."""
+    """y [B, T, C], w [C, K] -> y + causal depthwise conv (fp32 inside).
+    out[t] = y[t] + sum_j w[:, j] * y[t - j]. One grouped conv1d, so
+    autograd keeps a single copy of the input (the earlier K-term loop
+    kept ~2K stream-sized fp32 temporaries per layer)."""
     import torch.nn.functional as F
-    yf = y.float()
-    out = yf + w[:, 0].float() * yf
-    for j in range(1, w.shape[1]):
-        out = out + w[:, j].float() * F.pad(yf[:, :-j], (0, 0, j, 0))
-    return out.to(y.dtype)
+    K = w.shape[1]
+    with torch.autocast(device_type=y.device.type, enabled=False):
+        yf = y.float().transpose(1, 2)                         # [B, C, T]
+        ker = w.float().flip(1).unsqueeze(1)                   # [C, 1, K]
+        out = yf + F.conv1d(F.pad(yf, (K - 1, 0)), ker, groups=w.shape[0])
+    return out.transpose(1, 2).to(y.dtype)
 
 
 class CausalDWConv(torch.autograd.Function):

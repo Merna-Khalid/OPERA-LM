@@ -190,7 +190,7 @@ class Muon(torch.optim.Optimizer):
         # recipe's Adam-equivalent AdamW(weight_decay=0.0).
 
 
-EXCLUDE_SUBSTR = ('emb', 'gate', 'quat', 'theta', 'beta', 'hmem_conv')
+EXCLUDE_SUBSTR = ('emb', 'gate', 'quat', 'theta', 'beta', 'hmem_conv', 'stream_conv')
 
 
 def split_muon_params(model, include=()):
