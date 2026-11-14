@@ -17,9 +17,22 @@ Reading the accuracy:
             bind the queried key to its value (no recall)
     ~1    : recall
 
+Two-hop variant (--hops 2), the depth test:
+    k1 a1 ... kN aN | a_s1 b_s1 ... a_sN b_sN | filler ... q ... q ...
+The first block binds each key to a middle token a, the second block (in
+shuffled order) binds each a to a value b. A query re-inserts a key; the
+target is b. One memory read returns a from k; reaching b needs a second
+read keyed on the RETRIEVED a, i.e. a second layer. Middle tokens have
+their own vocabulary range [MID0, MID0+NM), appended after the filler so
+the one-hop vocabulary (and its results) are unchanged.
+--target mid keeps the two-hop layout but asks for a (one hop): the
+control that separates "depth cannot chain" from "the memory is too
+noisy with 2N stored pairs".
+
 Usage:
   python experiments/mqar.py [--d 256] [--layers 2] [--steps 4000]
       [--T 256] [--pairs 4 8 16 32] [--batch 64] [--device mps]
+      [--hops 2] [--target mid]
 """
 import argparse
 import json
@@ -40,11 +53,16 @@ NK, NV, NF = 512, 512, 64
 KEY0, VAL0 = 1, 1 + NK
 FIL0 = VAL0 + NV
 VOCAB = FIL0 + NF
+NM = 512
+MID0 = VOCAB                      # two-hop only; one-hop vocab unchanged
 
 
-def make_batch(B, T, N, g, device):
+def make_batch(B, T, N, g, device, hops=1, target='value', with_mid=False):
     """ids [B, T], query mask [B, T] (True where the NEXT token is a
     recalled value), and the key->query distance at each query."""
+    if hops == 2:
+        out = _make_batch_2hop(B, T, N, g, device, target)
+        return out if with_mid else out[:3]
     ids = torch.randint(FIL0, FIL0 + NF, (B, T), generator=g)
     qmask = torch.zeros(B, T, dtype=torch.bool)
     dist = torch.zeros(B, T, dtype=torch.long)
@@ -67,14 +85,43 @@ def make_batch(B, T, N, g, device):
     return ids.to(device), qmask.to(device), dist.to(device)
 
 
-def evaluate(model, T, N, device, n=512, seed=123, control=False):
+def _make_batch_2hop(B, T, N, g, device, target):
+    ids = torch.randint(FIL0, FIL0 + NF, (B, T), generator=g)
+    qmask = torch.zeros(B, T, dtype=torch.bool)
+    dist = torch.zeros(B, T, dtype=torch.long)
+    midt = torch.zeros(B, T, dtype=torch.long)   # hop-1 answer at each query
+    for b in range(B):
+        keys = torch.randperm(NK, generator=g)[:N] + KEY0
+        mids = torch.randperm(NM, generator=g)[:N] + MID0
+        vals = torch.randperm(NV, generator=g)[:N] + VAL0
+        ids[b, 0:2 * N:2] = keys
+        ids[b, 1:2 * N:2] = mids
+        order = torch.randperm(N, generator=g)       # second block shuffled
+        ids[b, 2 * N:4 * N:2] = mids[order]
+        ids[b, 2 * N + 1:4 * N:2] = vals[order]
+        slots = (T - 4 * N - 1) // 2
+        assert slots >= N, "sequence too short for this many pairs"
+        qpos = 2 * torch.randperm(slots, generator=g)[:N] + 4 * N
+        ans = mids if target == 'mid' else vals
+        for i in range(N):
+            p = int(qpos[i])
+            ids[b, p] = keys[i]
+            ids[b, p + 1] = ans[i]
+            qmask[b, p] = True
+            dist[b, p] = p - 2 * i
+            midt[b, p] = mids[i]
+    return ids.to(device), qmask.to(device), dist.to(device), midt.to(device)
+
+
+def evaluate(model, T, N, device, n=512, seed=123, control=False, hops=1,
+             target='value'):
     g = torch.Generator().manual_seed(seed + N)
     correct = total = 0
     bydist = {}
     model.eval()
     with torch.no_grad():
         for _ in range(n // 64):
-            ids, qm, dist = make_batch(64, T, N, g, 'cpu')
+            ids, qm, dist = make_batch(64, T, N, g, 'cpu', hops, target)
             ids_d = ids.to(device)
             lens = torch.full((64,), T, device=device)
             logits = model(ids_d, lens, head_last_only=True).logits[-1].float().cpu()
@@ -91,6 +138,63 @@ def evaluate(model, T, N, device, n=512, seed=123, control=False):
                     bydist[lo] = (c + (ok & sel).sum().item(), t + sel.sum().item())
     model.train()
     return correct / max(total, 1), {k: c / t for k, (c, t) in sorted(bydist.items())}
+
+
+def key_diagnostic(model, T, N, device, seed=777):
+    """Two-hop only. For each layer's memory: mean key similarity (per-slot
+    unit-quaternion dot, averaged over slots; 1 = identical keys) between
+    the READ key at a query position and the WRITE keys that bound
+      own_k  : the query key's own pair in block 1   (retrieves the middle)
+      oth_k  : other keys in block 1
+      own_a  : the matching middle token in block 2   (retrieves the VALUE:
+               the second hop needs this one high, in some layer)
+      oth_a  : other middle tokens in block 2
+    plus the mean write gate at block-2 value positions."""
+    g = torch.Generator().manual_seed(seed)
+    ids, qm, _, midt = make_batch(64, T, N, g, device, 2, 'value', with_mid=True)
+    lens = torch.full((64,), T, device=device)
+    cap = {}
+    orig = model._hmem_read
+
+    def spy(x, layer_idx):
+        cap[layer_idx] = x.detach()
+        return orig(x, layer_idx)
+    model._hmem_read = spy
+    model.eval()
+    with torch.no_grad():
+        model(ids, lens, head_last_only=True)
+    model._hmem_read = orig
+    model.train()
+    out = {}
+    for li, x in sorted(cap.items()):
+        with torch.no_grad():
+            k, _, w = model._hmem_parts(x.float(), li)
+        k = k.cpu()
+        w = w.cpu()
+        acc = {'own_k': [], 'oth_k': [], 'own_a': [], 'oth_a': []}
+        idc = ids.cpu()
+        for b, pq in qm.cpu().nonzero().tolist():
+            sim = (k[b, pq][None] * k[b, :4 * N]).sum(-1).mean(-1)   # [4N]
+            kpos = (idc[b, 0:2 * N:2] == idc[b, pq]).nonzero().item() * 2
+            apos = 2 * N + 2 * (idc[b, 2 * N:4 * N:2]
+                                == midt[b, pq].item()).nonzero().item()
+            m1 = torch.zeros(4 * N, dtype=torch.bool)
+            m1[0:2 * N:2] = True
+            m2 = torch.zeros(4 * N, dtype=torch.bool)
+            m2[2 * N:4 * N:2] = True
+            acc['own_k'].append(sim[kpos].item())
+            acc['own_a'].append(sim[apos].item())
+            m1[kpos] = False
+            m2[apos] = False
+            acc['oth_k'].append(sim[m1].mean().item())
+            acc['oth_a'].append(sim[m2].mean().item())
+        r = {a: sum(v) / len(v) for a, v in acc.items()}
+        r['write_gate_block2_vals'] = w[:, 2 * N + 1:4 * N:2].mean().item()
+        r['write_gate_block1_vals'] = w[:, 1:2 * N:2].mean().item()
+        out[li] = r
+        print(f"  key diag N={N} layer {li + 1}: " + "  ".join(
+            f"{a} {v:+.3f}" for a, v in r.items()), flush=True)
+    return out
 
 
 def main():
@@ -113,19 +217,51 @@ def main():
                    help='pipeline sanity check: at the same query positions '
                         'the target is the PREVIOUS token (purely local copy, '
                         'no key->value binding needed)')
+    p.add_argument('--hops', type=int, default=1, choices=[1, 2],
+                   help='2: key -> middle -> value chains (the depth test)')
+    p.add_argument('--target', default='value', choices=['value', 'mid'],
+                   help="with --hops 2: 'mid' asks for the middle token "
+                        "(one hop in the two-hop layout; fidelity control)")
+    p.add_argument('--mid-aux', type=float, default=0.0,
+                   help='two-hop only: weight of a loss asking LAYER 1 to '
+                        'output the middle token at each query (a '
+                        'diagnostic: hands layer 2 a solved first hop)')
+    p.add_argument('--mid-probe', action='store_true',
+                   help='apply --mid-aux through a SEPARATE linear probe on '
+                        'the layer-1 stream instead of the shared head')
+    p.add_argument('--diag', action='store_true',
+                   help='two-hop: print per-layer memory key similarities')
+    p.add_argument('--save', default='',
+                   help='path to save the trained state_dict (small)')
+    p.add_argument('--hmem-chain', action='store_true',
+                   help='experimental: chainable memory (see model.py)')
+    p.add_argument('--tie', action='store_true',
+                   help='tie embedding and head (a retrieved token is then '
+                        'written in the same code as an input token)')
+    p.add_argument('--resid', default='blend', choices=['blend', 'add'],
+                   help="'add': additive pre-norm residual, 1/sqrt(2L) init")
     args = p.parse_args()
     dev = args.device
+    vocab = VOCAB + (NM if args.hops == 2 else 0)
     torch.manual_seed(args.seed)
     model = OperaSpinorFenwickTree(
-        vocab_size=VOCAB, d=args.d, nb=args.d // 4, num_layers=args.layers,
+        vocab_size=vocab, d=args.d, nb=args.d // 4, num_layers=args.layers,
         pe_mode='none', fold_mode='left', rot_mode='free',
         head_mode='stream', fold_impl='downsweep',
         use_metal=(dev == 'mps'), hmem_nb=args.hmem_nb,
-        hmem_decay=args.hmem_decay, hmem_conv=args.hmem_conv).to(dev)
+        hmem_decay=args.hmem_decay, hmem_conv=args.hmem_conv,
+        tie=args.tie, resid_mode=args.resid, hmem_chain=args.hmem_chain,
+        resid_init_scale=('auto' if args.resid == 'add' else None)).to(dev)
     mu, ad = split_muon_params(model, ('fusion_gate',))
+    probe = None
+    if args.mid_probe:
+        probe = torch.nn.Linear(model.head.in_features if hasattr(model, 'head')
+                                and hasattr(model.head, 'in_features') else args.d,
+                                vocab).to(dev)
     opt = Muon([{'params': [q for _, q in mu], 'names': [n for n, _ in mu],
                  'use_muon': True, 'lr': 0.02, 'weight_decay': 0.01},
-                {'params': [q for _, q in ad], 'use_muon': False, 'lr': 1e-3}],
+                {'params': [q for _, q in ad] + (list(probe.parameters()) if probe else []),
+                 'use_muon': False, 'lr': 1e-3}],
                lr=1e-3)
     base_lr = [grp['lr'] for grp in opt.param_groups]
     g = torch.Generator().manual_seed(args.seed + 1)
@@ -133,37 +269,57 @@ def main():
     t0 = time.time()
     print(f"[{args.tag}] OPERA d={args.d} L={args.layers} hmem={args.hmem_nb} "
           f"decay={args.hmem_decay} conv={args.hmem_conv} T={args.T} "
-          f"pairs={args.pairs} vocab={VOCAB} steps={args.steps}", flush=True)
+          f"pairs={args.pairs} vocab={vocab} steps={args.steps} "
+          f"hops={args.hops} target={args.target}", flush=True)
     for step in range(args.steps):
         f = (step + 1) / warm if step < warm else \
             0.5 * (1 + math.cos(math.pi * (step - warm) / (args.steps - warm)))
         for grp, lr0 in zip(opt.param_groups, base_lr):
             grp['lr'] = lr0 * f
         N = args.pairs[step % len(args.pairs)]
-        ids, qm, _ = make_batch(args.batch, args.T, N, g, dev)
+        ids, qm, _, *mid = make_batch(args.batch, args.T, N, g, dev, args.hops,
+                                      args.target, with_mid=args.mid_aux > 0)
         lens = torch.full((args.batch,), args.T, device=dev)
         with torch.autocast(dev if dev != 'cpu' else 'cpu', dtype=torch.bfloat16,
                             enabled=(dev != 'cpu')):
-            logits = model(ids, lens, head_last_only=True).logits[-1]
+            out = model(ids, lens, head_last_only=args.mid_aux <= 0,
+                        return_states=probe is not None)
+            all_logits = out.logits
+            logits = all_logits[-1]
+            mid_logits = (probe(out.states[0].float()) if probe is not None
+                          else all_logits[0])
         tgt = (torch.roll(ids, 1, dims=1) if args.control
                else torch.roll(ids, -1, dims=1))
         loss = F.cross_entropy(logits.float()[qm], tgt[qm])
+        if args.mid_aux > 0:
+            mid_loss = F.cross_entropy(mid_logits.float()[qm], mid[0][qm])
+            loss = loss + args.mid_aux * mid_loss
         opt.zero_grad()
         loss.backward()
         opt.step()
         if step % 500 == 0 or step == args.steps - 1:
-            print(f"  step {step:5d}  query loss {loss.item():.3f}  "
+            extra = (f"(layer-1 mid loss {mid_loss.item():.3f})  "
+                     if args.mid_aux > 0 else '')
+            print(f"  step {step:5d}  query loss {loss.item():.3f}  {extra}"
                   f"({time.time() - t0:.0f}s)", flush=True)
     res = {'tag': args.tag, 'd': args.d, 'layers': args.layers, 'T': args.T,
            'hmem_nb': args.hmem_nb, 'hmem_decay': args.hmem_decay,
-           'hmem_conv': args.hmem_conv,
+           'hmem_conv': args.hmem_conv, 'hops': args.hops,
+           'target': args.target, 'seed': args.seed,
+           'tie': args.tie, 'resid': args.resid, 'mid_aux': args.mid_aux, 'mid_probe': args.mid_probe, 'hmem_chain': args.hmem_chain,
            'steps': args.steps, 'results': {}}
     print("\n  accuracy at query positions (chance 1/512; 'knows the value set' ~1/N):")
     for N in args.pairs:
-        acc, bd = evaluate(model, args.T, N, dev, control=args.control)
+        acc, bd = evaluate(model, args.T, N, dev, control=args.control,
+                           hops=args.hops, target=args.target)
         res['results'][N] = {'acc': acc, 'by_distance': bd, 'one_over_N': 1 / N}
         print(f"  N={N:3d}  acc {acc:.3f}   (1/N = {1 / N:.3f})   by key->query distance: "
               + " ".join(f"[{k},...):{v:.2f}" for k, v in bd.items()), flush=True)
+    if args.diag and args.hops == 2:
+        res['key_diag'] = {N: key_diagnostic(model, args.T, N, dev)
+                           for N in (4, 16)}
+    if args.save:
+        torch.save(model.state_dict(), args.save)
     out = os.path.join(ROOT, 'runs_reprs', f'mqar_{args.tag}.json')
     json.dump(res, open(out, 'w'), indent=2)
     print(f"  wrote {out}")
