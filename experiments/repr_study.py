@@ -415,7 +415,9 @@ for _sfx in ('', '_s43', '_s44'):
             ('dp4_d364_ann_frl', 364, 4, dict(aux_anneal_frac=0.5, frame_mode='linear')),
             ('dp4_d364_ann_frb', 364, 4, dict(aux_anneal_frac=0.5, frame_mode='block')),
             # memory keys as scaled rotors (normalized over all slots)
-            ('dp2_d512_ann_kg', 512, 2, dict(aux_anneal_frac=0.5, hmem_key_norm='global'))):
+            ('dp2_d512_ann_kg', 512, 2, dict(aux_anneal_frac=0.5, hmem_key_norm='global')),
+            # scale-balanced geometric product (geometric-mean magnitude)
+            ('dp2_d512_ann_pb', 512, 2, dict(aux_anneal_frac=0.5, product_scale='balanced'))):
         _n = _nm + _sfx
         RECIPE[_n] = dict(optimizer='muon', muon_lr=0.02,
                           muon_include='fusion_gate', muon_wd=0.01,

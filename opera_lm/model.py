@@ -463,7 +463,8 @@ class OperaSpinorFenwickTree(nn.Module):
                  fold_impl='compact', lowrank_gain=False, fold_dir='left',
                  future_bag=None, resid_init_scale=None, hmem_nb=0,
                  hmem_decay='none', hmem_conv=0, hmem_chain=False,
-                 stream_conv=0, frame_mode='none', hmem_key_norm='slot'):
+                 stream_conv=0, frame_mode='none', hmem_key_norm='slot',
+                 product_scale='none'):
         super().__init__()
         assert d == 4 * nb, f"d must equal 4*nb (got d={d}, nb={nb})"
         # STREAM / TREE-WIDTH ARMS (architecture review 2026-09-24; draft
@@ -1036,6 +1037,16 @@ class OperaSpinorFenwickTree(nn.Module):
         # read weight |k_s|: a matched filter). No parameters, no lookup.
         assert hmem_key_norm in ('slot', 'global')
         self.hmem_key_norm = hmem_key_norm
+        # product_scale (EXPERIMENTAL): the Hamilton product multiplies
+        # magnitudes, so the node's product path is quadratic in the state
+        # scale while the two child paths are linear (measured 1.3-13x a
+        # child's size in trained models, growing with training).
+        # 'balanced' keeps the product's direction and gives it the
+        # geometric mean of the two (pre-mapped) children's magnitudes,
+        # per block: geo / sqrt(|p0| |p1|). Applied as a factor on the
+        # product gate, so the fused kernels are unchanged. No parameters.
+        assert product_scale in ('none', 'balanced')
+        self.product_scale = product_scale
         # hmem_conv=K>0 (docs/OPERA_Recall_Research_2026-09-24.md §7): a
         #   causal depthwise convolution of width K with residual over the
         #   memory's raw projection (keys, values, write/forget logits):
@@ -1877,6 +1888,15 @@ class OperaSpinorFenwickTree(nn.Module):
                                        R_L, R_R, R_O, gate_bias,
                                        gate_scale, level_idx, fold)
 
+    @staticmethod
+    def _product_balance(s0, v0, s1, v1):
+        """1 / sqrt(|p0| |p1|) per block for children p = (s, v): the
+        factor that gives the Hamilton product (norm |p0| |p1|) the
+        geometric-mean magnitude of its two factors."""
+        n0 = s0.float() ** 2 + v0.float().pow(2).sum(-1)
+        n1 = s1.float() ** 2 + v1.float().pow(2).sum(-1)
+        return (n0 * n1 + 1e-12).pow(-0.25)
+
     def compose_pair_batch(self, h_left, h_right, layer_idx, R_L, R_R, R_O,
                            gate_bias=None, gate_scale=1.0, level_idx=None,
                            fold=False):
@@ -1913,6 +1933,12 @@ class OperaSpinorFenwickTree(nn.Module):
             g = torch.sigmoid(g.reshape(N, 3, self.nb_gate))
             if self.state_tie:
                 g = g.repeat(1, 1, self.state_mult)
+            if self.product_scale == 'balanced':
+                hlf, hrf = hl.float(), hr.float()
+                v0b = torch.einsum('kij,nkj->nki', R_L.float(), hlf[..., 1:])
+                v1b = torch.einsum('kij,nkj->nki', R_R.float(), hrf[..., 1:])
+                cb = self._product_balance(hlf[..., 0], v0b, hrf[..., 0], v1b)
+                g = torch.cat([g[:, :2], g[:, 2:] * cb.unsqueeze(1).to(g.dtype)], 1)
             parent = fused_node(hl, hr, R_L, R_R, R_O, g).reshape(N, -1)
             parent = self._node_mix(parent, layer_idx)
             if getattr(self, '_need_locks', False):
@@ -2008,6 +2034,8 @@ class OperaSpinorFenwickTree(nn.Module):
             # it -- same gate as the fused-metal path above.
             lock_scalar = torch.zeros(N, 1, device=h_left.device)
 
+        if self.product_scale == 'balanced':
+            g2 = g2 * self._product_balance(s0, v0, s1, v1).to(g2.dtype)
         fs = torch.addcmul(torch.addcmul(g0 * s0, g1, s1), g2, gs)
         fv = torch.addcmul(torch.addcmul(g0.unsqueeze(-1) * v0,
                                          g1.unsqueeze(-1), v1),
