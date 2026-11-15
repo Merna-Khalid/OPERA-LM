@@ -304,3 +304,105 @@ class LOMuon(Muon):
         cap = level_capture_dict()
         if cap is not None:
             cap['grads'] = {}
+
+
+class SOAP(Muon):
+    """SOAP (Vyas et al. 2024, arXiv 2409.11321: Shampoo in Adam's
+    eigenbasis) for the matrix-shaped (`use_muon`) groups, AdamW for the
+    rest -- the same routing, schedule and resume machinery as Muon, with
+    only the matrix update replaced. A different family from Muon: no
+    orthogonalization; Adam (with its second-moment variance adaptation)
+    is run in the slowly-changing eigenbasis of the Kronecker-factored
+    gradient covariance.
+
+    Per parameter G with dims (d_1, ..., d_k), following the reference
+    implementation (github.com/nikhilvyas/SOAP):
+        GG_i <- b2 * GG_i + (1 - b2) * G_(i) G_(i)^T        one per dim
+        Q_i   = eigenvectors of GG_i (eigh once, then one QR power
+                iteration every `precond_freq` steps)
+        G'    = G x_1 Q_1^T ... x_k Q_k^T                     rotate
+        m <- b1 m + (1 - b1) G' ;  v <- b2 v + (1 - b2) G'^2  Adam there
+        W <- W - lr * (m / (sqrt(v) + eps)) rotated back, bias-corrected
+    The first step only initializes the preconditioner (no update). Dims
+    of size 1 or above `max_precond_dim` are left unrotated (plain Adam
+    along them). The decompositions run on the CPU (MPS has no eigh/QR)."""
+
+    def __init__(self, param_groups, soap_betas=(0.95, 0.95),
+                 precond_freq=10, max_precond_dim=10000, soap_eps=1e-8, **kw):
+        super().__init__(param_groups, **kw)
+        self.soap_betas = soap_betas
+        self.precond_freq = int(precond_freq)
+        self.max_precond_dim = int(max_precond_dim)
+        self.soap_eps = soap_eps
+
+    @staticmethod
+    def _project(g, Q, back=False):
+        for q in Q:
+            if q is None:
+                g = g.permute(*range(1, g.ndim), 0)
+            else:
+                g = torch.tensordot(g, q, dims=[[0], [1 if back else 0]])
+        return g
+
+    @staticmethod
+    def _decomp(fn, m):
+        dev = m.device
+        out = fn(m.detach().float().cpu())
+        return out.to(dev)
+
+    def _update_gg(self, state, g, b2):
+        for i, gg in enumerate(state['GG']):
+            if gg is None:
+                continue
+            other = [j for j in range(g.ndim) if j != i]
+            outer = torch.tensordot(g, g, dims=[other, other])
+            gg.lerp_(outer, 1 - b2)
+
+    def _muon_update_one(self, group, name, p, g, lr, momentum):
+        b1, b2 = self.soap_betas
+        state = self.state[p]
+        g = g.float()
+        if 'step' not in state:
+            state['step'] = 0
+            state['exp_avg'] = torch.zeros_like(g)
+            state['exp_avg_sq'] = torch.zeros_like(g)
+            state['GG'] = [None if (d == 1 or d > self.max_precond_dim)
+                           else torch.zeros(d, d, device=g.device)
+                           for d in g.shape]
+            self._update_gg(state, g, b2)
+            # eigenvectors, largest eigenvalue first
+            state['Q'] = [None if gg is None else self._decomp(
+                lambda m: torch.linalg.eigh(
+                    m + 1e-30 * torch.eye(m.shape[0]))[1].flip(1), gg)
+                for gg in state['GG']]
+            return                      # first step: initialization only
+        Q = state['Q']
+        gp = self._project(g, Q)
+        m, v = state['exp_avg'], state['exp_avg_sq']
+        state['step'] += 1
+        t = state['step']
+        m.mul_(b1).add_(gp, alpha=1 - b1)
+        v.mul_(b2).addcmul_(gp, gp, value=1 - b2)
+        step = lr * (1 - b2 ** t) ** 0.5 / (1 - b1 ** t)
+        upd = self._project(m / v.sqrt().add_(self.soap_eps), Q, back=True)
+        p.add_(upd.to(p.dtype), alpha=-step)
+        wd = group.get('weight_decay', 0.0)
+        if wd:
+            p.mul_(1 - lr * wd)
+        # preconditioner update AFTER the step (the current gradient must
+        # not shape its own projection)
+        self._update_gg(state, g, b2)
+        if t % self.precond_freq == 0:
+            m_orig = self._project(m, Q, back=True)
+            newQ = []
+            for i, (gg, q) in enumerate(zip(state['GG'], Q)):
+                if gg is None:
+                    newQ.append(None)
+                    continue
+                est = torch.einsum('ij,ik,kj->j', q, gg, q)   # diag(Q^T GG Q)
+                idx = torch.argsort(est, descending=True)
+                state['exp_avg_sq'] = state['exp_avg_sq'].index_select(i, idx)
+                newQ.append(self._decomp(
+                    lambda a: torch.linalg.qr(a)[0], gg @ q[:, idx]))
+            state['Q'] = newQ
+            state['exp_avg'] = self._project(m_orig, newQ)

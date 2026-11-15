@@ -420,6 +420,14 @@ for _sfx in ('', '_s43', '_s44'):
         RECIPE[_n] = dict(optimizer='muon', muon_lr=0.02,
                           muon_include='fusion_gate', muon_wd=0.01,
                           hmem_nb=_d // 4, **_DP, **_extra)
+        # SOAP instead of Muon on the same matrix groups, three learning
+        # rates around the reference default (3e-3)
+        if _nm == 'dp2_d512_ann':
+            for _lr, _t in ((1e-3, '1e3'), (3e-3, '3e3'), (1e-2, '1e2')):
+                _m = f'{_nm}_soap{_t}{_sfx}'
+                RECIPE[_m] = dict(RECIPE[_n], matrix_opt='soap', muon_lr=_lr)
+                ARMS[_m] = ('bytes', 1024, _d, _d // 4)
+                LAYERS[_m] = _L
         ARMS[_n] = ('bytes', 1024, _d, _d // 4)
         LAYERS[_n] = _L
     # ROTATIONS: the b2m_hmem128_gated recipe with the per-block 3x3 maps

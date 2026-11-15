@@ -402,7 +402,7 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
           lowrank_gain=False, fold_dir='left',
           future_bag=None, future_weight=0.1,
           far_weight=0.0, far_n=8, far_d=100, byte_dropout=0.0,
-          mask_id=2, resid_init_scale=None, hmem_nb=0, hmem_decay='none', hmem_conv=0, stream_conv=0, frame_mode='none', hmem_key_norm='slot',
+          mask_id=2, resid_init_scale=None, hmem_nb=0, hmem_decay='none', hmem_conv=0, stream_conv=0, frame_mode='none', hmem_key_norm='slot', matrix_opt='muon',
           samuon_gamma=1.0, samuon_warmup_frac=0.3,
           packed_data=None, ddp=False,
           muon_fresh_substr='', muon_fresh_warmup=0,
@@ -509,6 +509,8 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
         tag.append(f'opt-{optimizer}')
         if optimizer == 'muon' and muon_lr != 0.02:
             tag.append(f'mlr{muon_lr}')
+        if matrix_opt != 'muon':
+            tag.append(matrix_opt)
     if msup: tag.append('msup')
     if readout_mode != 'none': tag.append(f'ro-{readout_mode}')
     if mem_mode != 'none': tag.append(f'mem-{mem_mode}{mem_dim}')
@@ -859,10 +861,18 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
             if is_main:
                 print(f"  LOMuon: {len(lo_names)} scale-tied fusion "
                       f"tensors, mode={lo_muon}", flush=True)
+        elif matrix_opt == 'soap':
+            # SOAP on the matrix groups instead of Muon's orthogonalized
+            # update (same routing / schedule / resume; muon_lr is then
+            # SOAP's learning rate, reference default 3e-3)
+            assert samuon_gamma == 1.0, 'samuon_gamma is a Muon option'
+            from .muon import SOAP
+            opt = SOAP(groups, lr=max_lr)
         else:
+            assert matrix_opt == 'muon', matrix_opt
             opt = Muon(groups, lr=max_lr)
         if is_main:
-            print(f"  Muon: {sum(p.numel() for _, p in muon_np):,} matrix "
+            print(f"  {'SOAP' if matrix_opt == 'soap' else 'Muon'}: {sum(p.numel() for _, p in muon_np):,} matrix "
                   f"params (lr {muon_lr}"
                   + (f", include {list(include)}" if include else "")
                   + (f", wd {muon_wd}" if muon_wd else "")
@@ -1338,7 +1348,7 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
         'far_weight': far_weight, 'far_n': far_n, 'far_d': far_d,
         'byte_dropout': byte_dropout,
         'resid_init_scale': resid_init_scale, 'hmem_nb': hmem_nb,
-        'hmem_decay': hmem_decay, 'hmem_conv': hmem_conv, 'stream_conv': stream_conv, 'frame_mode': frame_mode, 'hmem_key_norm': hmem_key_norm,
+        'hmem_decay': hmem_decay, 'hmem_conv': hmem_conv, 'stream_conv': stream_conv, 'frame_mode': frame_mode, 'hmem_key_norm': hmem_key_norm, 'matrix_opt': matrix_opt,
         'samuon_gamma': samuon_gamma,
         'samuon_warmup_frac': samuon_warmup_frac,
         'vocab_size': actual_vocab_size, 'max_len': max_len,
