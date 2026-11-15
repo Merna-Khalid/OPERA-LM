@@ -402,7 +402,7 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
           lowrank_gain=False, fold_dir='left',
           future_bag=None, future_weight=0.1,
           far_weight=0.0, far_n=8, far_d=100, byte_dropout=0.0,
-          mask_id=2, resid_init_scale=None, hmem_nb=0, hmem_decay='none', hmem_conv=0, stream_conv=0, frame_mode='none', hmem_key_norm='slot', matrix_opt='muon',
+          mask_id=2, resid_init_scale=None, hmem_nb=0, hmem_decay='none', hmem_conv=0, stream_conv=0, frame_mode='none', hmem_key_norm='slot', matrix_opt='muon', rot_opt='matrix',
           samuon_gamma=1.0, samuon_warmup_frac=0.3,
           packed_data=None, ddp=False,
           muon_fresh_substr='', muon_fresh_warmup=0,
@@ -511,6 +511,8 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
             tag.append(f'mlr{muon_lr}')
         if matrix_opt != 'muon':
             tag.append(matrix_opt)
+        if rot_opt != 'matrix':
+            tag.append(f'rot-{rot_opt}')
     if msup: tag.append('msup')
     if readout_mode != 'none': tag.append(f'ro-{readout_mode}')
     if mem_mode != 'none': tag.append(f'mem-{mem_mode}{mem_dim}')
@@ -825,6 +827,22 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
         # §8f for the required smoke test before using this on a real
         # budget. With muon_fresh_substr='' (the default) this entire
         # block is skipped and training is byte-for-byte unchanged.
+        # rot_opt: who updates the per-block 3x3 maps (rot_free).
+        #   'matrix' (default) -- the matrix optimizer, as before;
+        #   'adamw'  -- plain AdamW at max_lr (entrywise);
+        #   'rotor'  -- the rotor update (muon.Muon._rotor_step): Adam on
+        #               the turning part of each block's gradient, applied
+        #               as an exact rotation, at max_lr.
+        assert rot_opt in ('matrix', 'adamw', 'rotor'), rot_opt
+        rotor_np = []
+        if rot_opt != 'matrix':
+            rot = [(n, q) for n, q in muon_np if 'rot_free' in n]
+            assert rot, 'rot_opt needs rot_free parameters in the matrix group'
+            muon_np = [(n, q) for n, q in muon_np if 'rot_free' not in n]
+            if rot_opt == 'adamw':
+                adam_np = adam_np + rot
+            else:
+                rotor_np = rot
         fresh_substr = tuple(s for s in muon_fresh_substr.split(',') if s)
         fresh_np = []
         if fresh_substr:
@@ -852,6 +870,13 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
                  'sa_gamma': float(samuon_gamma),
                  'sa_warmup': int(round(samuon_warmup_frac * steps)),
                  'fresh_warmup': int(muon_fresh_warmup)})
+        if rotor_np:
+            groups.append({'params': [p for _, p in rotor_np],
+                           'use_muon': False, 'rotor': True, 'lr': max_lr})
+            if is_main:
+                print(f"  rotor update: {sum(p.numel() for _, p in rotor_np):,} "
+                      f"params in {[n for n, _ in rotor_np]} (lr {max_lr})",
+                      flush=True)
         if lo_muon:
             lo_names = [n for n, _ in muon_np if n.startswith('fusion_gate')]
             opt = LOMuon(groups, lo_names=lo_names, lo_mode=lo_muon,
@@ -1348,7 +1373,7 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
         'far_weight': far_weight, 'far_n': far_n, 'far_d': far_d,
         'byte_dropout': byte_dropout,
         'resid_init_scale': resid_init_scale, 'hmem_nb': hmem_nb,
-        'hmem_decay': hmem_decay, 'hmem_conv': hmem_conv, 'stream_conv': stream_conv, 'frame_mode': frame_mode, 'hmem_key_norm': hmem_key_norm, 'matrix_opt': matrix_opt,
+        'hmem_decay': hmem_decay, 'hmem_conv': hmem_conv, 'stream_conv': stream_conv, 'frame_mode': frame_mode, 'hmem_key_norm': hmem_key_norm, 'matrix_opt': matrix_opt, 'rot_opt': rot_opt,
         'samuon_gamma': samuon_gamma,
         'samuon_warmup_frac': samuon_warmup_frac,
         'vocab_size': actual_vocab_size, 'max_len': max_len,

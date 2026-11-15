@@ -428,6 +428,15 @@ for _sfx in ('', '_s43', '_s44'):
                 RECIPE[_m] = dict(RECIPE[_n], matrix_opt='soap', muon_lr=_lr)
                 ARMS[_m] = ('bytes', 1024, _d, _d // 4)
                 LAYERS[_m] = _L
+            # who updates the per-block 3x3 maps: AdamW, or the rotor
+            # update that keeps them exact rotations (Muon and SOAP on the
+            # rest)
+            for _base, _bt in ((_n, ''), (f'{_nm}_soap3e3{_sfx}', '_soap3e3')):
+                for _ro in ('adamw', 'rotor'):
+                    _m = f'{_nm}{_bt}_rot{_ro}{_sfx}'
+                    RECIPE[_m] = dict(RECIPE[_base], rot_opt=_ro)
+                    ARMS[_m] = ('bytes', 1024, _d, _d // 4)
+                    LAYERS[_m] = _L
         ARMS[_n] = ('bytes', 1024, _d, _d // 4)
         LAYERS[_n] = _L
     # ROTATIONS: the b2m_hmem128_gated recipe with the per-block 3x3 maps

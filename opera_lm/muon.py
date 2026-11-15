@@ -93,6 +93,32 @@ def samuon_lite_reshape(o, d, gamma_t, state, iters=5):
     return (gamma_t * o.float() - (gamma_t - 1.0) * head).to(o.dtype)
 
 
+def _nearest_rotation(M):
+    """Polar factor of (..., 3, 3) maps with determinant forced to +1
+    (the closest proper rotation in Frobenius norm). SVD runs on CPU."""
+    U, _, Vh = torch.linalg.svd(M.detach().float().cpu())
+    sgn = torch.sign(torch.linalg.det(U @ Vh))
+    U = torch.cat([U[..., :2], U[..., 2:] * sgn[..., None, None]], -1)
+    return (U @ Vh).to(device=M.device, dtype=M.dtype)
+
+
+def _so3_exp(w):
+    """Rotation matrices exp(hat(w)) for axis-angle vectors w (..., 3),
+    Rodrigues' formula with series for small angles. hat(w) v = w x v."""
+    th2 = (w * w).sum(-1)
+    th = th2.sqrt()
+    small = th < 1e-3
+    ths = torch.where(small, torch.ones_like(th), th)
+    a = torch.where(small, 1 - th2 / 6, torch.sin(ths) / ths)
+    b = torch.where(small, 0.5 - th2 / 24, (1 - torch.cos(ths)) / (ths * ths))
+    z = torch.zeros_like(th)
+    K = torch.stack([torch.stack([z, -w[..., 2], w[..., 1]], -1),
+                     torch.stack([w[..., 2], z, -w[..., 0]], -1),
+                     torch.stack([-w[..., 1], w[..., 0], z], -1)], -2)
+    eye = torch.eye(3, device=w.device, dtype=w.dtype)
+    return eye + a[..., None, None] * K + b[..., None, None] * (K @ K)
+
+
 class Muon(torch.optim.Optimizer):
     """Muon for `use_muon` groups, AdamW for the rest.
 
@@ -119,9 +145,54 @@ class Muon(torch.optim.Optimizer):
         for group in self.param_groups:
             if group['use_muon']:
                 self._muon_step(group)
+            elif group.get('rotor'):
+                self._rotor_step(group)
             else:
                 self._adamw_step(group)
         return loss
+
+    def _rotor_step(self, group):
+        """Rotor update for per-block 3x3 maps (..., 3, 3) that are meant
+        to be rotations (the model's rot_free tensor).
+
+        Each map R is kept on SO(3) exactly. The Euclidean gradient G is
+        read in the map's own frame, A = R^T G; only its turning part is
+        used -- the three numbers w with dL/d(eps) of R exp(hat(eps)),
+        w = (A21 - A12, A02 - A20, A10 - A01). Those go through Adam
+        (group betas / eps, bias-corrected) and the step is applied as an
+        actual rotation, R <- R exp(-lr * hat(step)) (Rodrigues), so a
+        block with no consistent signal does not drift off the manifold
+        and no block can stretch, collapse or reflect. On the first step
+        the stored map is replaced by its nearest rotation (polar factor,
+        determinant +1). No weight decay (it would shrink a rotation)."""
+        lr = group['lr']
+        b1, b2 = group['betas']
+        eps = group['eps']
+        for p in group['params']:
+            g = p.grad
+            if g is None:
+                continue
+            assert p.shape[-2:] == (3, 3), p.shape
+            state = self.state[p]
+            if 'step' not in state:
+                state['step'] = 0
+                state['exp_avg'] = p.new_zeros(p.shape[:-2] + (3,))
+                state['exp_avg_sq'] = p.new_zeros(p.shape[:-2] + (3,))
+            if state['step'] % 100 == 0:
+                # (re)project onto SO(3): the initial projection, then a
+                # guard against float drift from repeated products
+                p.copy_(_nearest_rotation(p))
+            state['step'] += 1
+            t = state['step']
+            A = p.mT.float() @ g.float()
+            w = torch.stack([A[..., 2, 1] - A[..., 1, 2],
+                             A[..., 0, 2] - A[..., 2, 0],
+                             A[..., 1, 0] - A[..., 0, 1]], -1)
+            m, v = state['exp_avg'], state['exp_avg_sq']
+            m.mul_(b1).add_(w, alpha=1 - b1)
+            v.mul_(b2).addcmul_(w, w, value=1 - b2)
+            d = (m / (1 - b1 ** t)) / ((v / (1 - b2 ** t)).sqrt() + eps)
+            p.copy_((p.float() @ _so3_exp(-lr * d)).to(p.dtype))
 
     def _muon_step(self, group):
         lr = group['lr']
