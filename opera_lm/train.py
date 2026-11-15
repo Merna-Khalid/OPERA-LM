@@ -402,7 +402,7 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
           lowrank_gain=False, fold_dir='left',
           future_bag=None, future_weight=0.1,
           far_weight=0.0, far_n=8, far_d=100, byte_dropout=0.0,
-          mask_id=2, resid_init_scale=None, hmem_nb=0, hmem_decay='none', hmem_conv=0, stream_conv=0, frame_mode='none',
+          mask_id=2, resid_init_scale=None, hmem_nb=0, hmem_decay='none', hmem_conv=0, stream_conv=0, frame_mode='none', hmem_key_norm='slot',
           samuon_gamma=1.0, samuon_warmup_frac=0.3,
           packed_data=None, ddp=False,
           muon_fresh_substr='', muon_fresh_warmup=0,
@@ -554,6 +554,7 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
     if resid_init_scale is not None: tag.append(f'rinit-{resid_init_scale}')
     if hmem_nb: tag.append(f'hmem{hmem_nb}')
     if hmem_decay != 'none': tag.append(f'hdecay-{hmem_decay}')
+    if hmem_key_norm != 'slot': tag.append(f'hkey-{hmem_key_norm}')
     if hmem_conv: tag.append(f'hconv{hmem_conv}')
     if stream_conv: tag.append(f'sconv{stream_conv}')
     if frame_mode != 'none': tag.append(f'frame-{frame_mode}')
@@ -665,6 +666,7 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
                                    resid_init_scale=resid_init_scale,
                                    hmem_nb=hmem_nb,
                                    hmem_decay=hmem_decay,
+                                   hmem_key_norm=hmem_key_norm,
                                    hmem_conv=hmem_conv, stream_conv=stream_conv,
                                    frame_mode=frame_mode
                                    ).to(torch_device)
@@ -1336,7 +1338,7 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
         'far_weight': far_weight, 'far_n': far_n, 'far_d': far_d,
         'byte_dropout': byte_dropout,
         'resid_init_scale': resid_init_scale, 'hmem_nb': hmem_nb,
-        'hmem_decay': hmem_decay, 'hmem_conv': hmem_conv, 'stream_conv': stream_conv, 'frame_mode': frame_mode,
+        'hmem_decay': hmem_decay, 'hmem_conv': hmem_conv, 'stream_conv': stream_conv, 'frame_mode': frame_mode, 'hmem_key_norm': hmem_key_norm,
         'samuon_gamma': samuon_gamma,
         'samuon_warmup_frac': samuon_warmup_frac,
         'vocab_size': actual_vocab_size, 'max_len': max_len,

@@ -343,7 +343,7 @@ class OperaDecoder:
                     self.hmem_yhist[l] = h
                     yc = m._hmem_conv_row(h, l).float()
                     n = m.hmem_nb
-                    k = F.normalize(yc[:4 * n].reshape(n, 4), dim=-1)
+                    k = m._hmem_keynorm(yc[:4 * n].reshape(n, 4))
                     v = yc[4 * n:8 * n].reshape(n, 4)
                     w = torch.sigmoid(yc[8 * n:8 * n + 1])
                     if m.hmem_decay == 'gated':

@@ -463,7 +463,7 @@ class OperaSpinorFenwickTree(nn.Module):
                  fold_impl='compact', lowrank_gain=False, fold_dir='left',
                  future_bag=None, resid_init_scale=None, hmem_nb=0,
                  hmem_decay='none', hmem_conv=0, hmem_chain=False,
-                 stream_conv=0, frame_mode='none'):
+                 stream_conv=0, frame_mode='none', hmem_key_norm='slot'):
         super().__init__()
         assert d == 4 * nb, f"d must equal 4*nb (got d={d}, nb={nb})"
         # STREAM / TREE-WIDTH ARMS (architecture review 2026-09-24; draft
@@ -1026,6 +1026,16 @@ class OperaSpinorFenwickTree(nn.Module):
         assert hmem_decay in ('none', 'fixed', 'gated')
         assert hmem_decay == 'none' or hmem_nb > 0
         self.hmem_decay = hmem_decay
+        # hmem_key_norm (EXPERIMENTAL): 'slot' = every slot's key is a unit
+        # quaternion (a pure rotation; the incumbent). 'global' = the key is
+        # normalized as ONE vector over all slots (mean |k_s|^2 = 1), so each
+        # slot's key is a SCALED rotor: rotation x dilation. A unit key
+        # cannot be orthogonal to another within a slot -- unbinding with
+        # the wrong key returns a rotated value of full norm -- whereas
+        # magnitudes let items occupy different slots (write weight |k_s|,
+        # read weight |k_s|: a matched filter). No parameters, no lookup.
+        assert hmem_key_norm in ('slot', 'global')
+        self.hmem_key_norm = hmem_key_norm
         # hmem_conv=K>0 (docs/OPERA_Recall_Research_2026-09-24.md §7): a
         #   causal depthwise convolution of width K with residual over the
         #   memory's raw projection (keys, values, write/forget logits):
@@ -2063,10 +2073,18 @@ class OperaSpinorFenwickTree(nn.Module):
         bias = torch.cat([W.new_zeros(8 * n),
                           self.hmem_write_gate[layer_idx].bias], 0)
         y = F.linear(x, W, bias).float()
-        k = F.normalize(y[..., :4 * n].reshape(*x.shape[:-1], n, 4), dim=-1)
+        k = self._hmem_keynorm(y[..., :4 * n].reshape(*x.shape[:-1], n, 4))
         v = y[..., 4 * n:8 * n].reshape(*x.shape[:-1], n, 4)
         w = torch.sigmoid(y[..., 8 * n:])
         return k, v, w
+
+    def _hmem_keynorm(self, kraw):
+        """Raw keys [.., n, 4] -> normalized keys (see hmem_key_norm)."""
+        if self.hmem_key_norm == 'global':
+            kf = kraw.float()
+            ms = kf.pow(2).sum((-1, -2), keepdim=True) / kf.shape[-2]
+            return kf * ms.add(1e-12).rsqrt()
+        return F.normalize(kraw, dim=-1)
 
     def _hmem_proj(self, x, layer_idx, conv=True):
         """Raw memory projection y [.., C]: keys | values | write logit |
@@ -2159,7 +2177,17 @@ class OperaSpinorFenwickTree(nn.Module):
             y = self._hmem_proj(x, layer_idx)
             L = (self.hmem_decay_logit[layer_idx]
                  if self.hmem_decay_logit is not None else None)
-            r = hmem_fused(y, L, self.hmem_nb, self.hmem_decay)
+            if self.hmem_key_norm == 'global':
+                # normalize the key channels here; the kernel then uses
+                # them as given (knorm=False)
+                n = self.hmem_nb
+                kg = self._hmem_keynorm(
+                    y[..., :4 * n].reshape(*y.shape[:-1], n, 4))
+                y = torch.cat([kg.reshape(*y.shape[:-1], 4 * n).to(y.dtype),
+                               y[..., 4 * n:]], -1)
+                r = hmem_fused(y, L, n, self.hmem_decay, knorm=False)
+            else:
+                r = hmem_fused(y, L, self.hmem_nb, self.hmem_decay)
             return self._hmem_out(r, layer_idx, x.dtype)
         k, v, w = self._hmem_parts(x, layer_idx)                 # [B,T,n,4]
         kprev = torch.cat([torch.zeros_like(k[:, :1]), k[:, :-1]], 1)

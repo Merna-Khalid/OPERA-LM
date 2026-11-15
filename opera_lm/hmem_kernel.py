@@ -220,6 +220,7 @@ kernel void hmem2_fwd(
     constant uint&      n   [[buffer(6)]],
     constant uint&      C   [[buffer(7)]],
     constant uint&      mode [[buffer(8)]],
+    constant uint&      knorm [[buffer(9)]],
     uint tid [[thread_position_in_grid]])
 {
     if (tid >= B * n) return;
@@ -231,7 +232,7 @@ kernel void hmem2_fwd(
         uint bt = b * T + t;
         uint yb = bt * C;
         float4 kr = ldy(y, yb + 4 * s);
-        float4 kt = kr / max(length(kr), 1e-12f);
+        float4 kt = (knorm != 0) ? kr / max(length(kr), 1e-12f) : kr;
         float4 vt = ldy(y, yb + 4 * n + 4 * s);
         float wt = sigm(float(y[yb + 8 * n]));
         float at = (mode == 2) ? sigm(float(y[yb + 8 * n + 1 + s]) + Ls)
@@ -257,6 +258,7 @@ kernel void hmem2_bwd(
     constant uint&      n   [[buffer(9)]],
     constant uint&      C   [[buffer(10)]],
     constant uint&      mode [[buffer(11)]],
+    constant uint&      knorm [[buffer(12)]],
     uint tid [[thread_position_in_grid]])
 {
     if (tid >= B * n) return;
@@ -270,7 +272,7 @@ kernel void hmem2_bwd(
     uint yl = (b * T + (T - 1)) * C;
     float4 krc = ldy(y, yl + 4 * s);
     float nc = length(krc);
-    float4 kc = krc / max(nc, 1e-12f);
+    float4 kc = (knorm != 0) ? krc / max(nc, 1e-12f) : krc;
     for (int t = int(T) - 1; t >= 0; --t) {
         uint bt = b * T + uint(t);
         uint yb = bt * C;
@@ -291,11 +293,12 @@ kernel void hmem2_bwd(
             Mp = ld4(Mo, j4);
             float4 krp = ldy(y, (bt - 1) * C + 4 * s);
             np_ = length(krp);
-            kp = krp / max(np_, 1e-12f);
+            kp = (knorm != 0) ? krp / max(np_, 1e-12f) : krp;
         }
         // through the normalization: d kr = (dk - k <k, dk>) / |kr|
-        float4 dkr = (nt > 1e-12f) ? (dkt - kt * dot(kt, dkt)) / nt
-                                   : dkt / 1e-12f;
+        float4 dkr = (knorm == 0) ? dkt
+                     : ((nt > 1e-12f) ? (dkt - kt * dot(kt, dkt)) / nt
+                                      : dkt / 1e-12f);
         st4(dy, yb + 4 * s, dkr);
         st4(dy, yb + 4 * n + 4 * s, wt * qmul(qconj(kp), G));
         dwp[bt * n + s] = dot(G, qmul(kp, vt)) * wt * (1.0f - wt);
@@ -322,11 +325,14 @@ def _get_lib2(dtype):
 _MODES = {'none': 0, 'fixed': 1, 'gated': 2}
 
 
-def hmem_fused_reference(y, L, n, mode):
-    """PyTorch reference of the fused v2 op (same math, fp32 inside)."""
+def hmem_fused_reference(y, L, n, mode, knorm=True):
+    """PyTorch reference of the fused v2 op (same math, fp32 inside).
+    knorm=False: the key channels are used as given (the caller has
+    already normalized them, e.g. model.hmem_key_norm='global')."""
     yf = y.float()
-    k = torch.nn.functional.normalize(
-        yf[..., :4 * n].reshape(*y.shape[:-1], n, 4), dim=-1)
+    k = yf[..., :4 * n].reshape(*y.shape[:-1], n, 4)
+    if knorm:
+        k = torch.nn.functional.normalize(k, dim=-1)
     v = yf[..., 4 * n:8 * n].reshape(*y.shape[:-1], n, 4)
     w = torch.sigmoid(yf[..., 8 * n])
     if mode == 'none':
@@ -340,7 +346,7 @@ def hmem_fused_reference(y, L, n, mode):
 
 class HmemFused(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, y, L, n, mode):
+    def forward(ctx, y, L, n, mode, knorm=True):
         B, T, C = y.shape
         y = y.contiguous()
         Lf = L.float().contiguous()
@@ -348,9 +354,10 @@ class HmemFused(torch.autograd.Function):
         r = torch.empty(B, T, n, 4, device=y.device, dtype=torch.float32)
         M = torch.empty_like(r)
         md = _MODES[mode]
-        lib.hmem2_fwd(y, Lf, r, M, B, T, n, C, md, threads=B * n)
+        kn = int(bool(knorm))
+        lib.hmem2_fwd(y, Lf, r, M, B, T, n, C, md, kn, threads=B * n)
         ctx.save_for_backward(y, Lf, M)
-        ctx.n, ctx.md, ctx.L_dtype = n, md, L.dtype
+        ctx.n, ctx.md, ctx.L_dtype, ctx.kn = n, md, L.dtype, kn
         return r
 
     @staticmethod
@@ -363,21 +370,21 @@ class HmemFused(torch.autograd.Function):
         dwp = torch.empty(B, T, n, device=y.device, dtype=torch.float32)
         dap = torch.empty_like(dwp)
         lib.hmem2_bwd(y, Lf, M, g.float().contiguous(), dy, dwp, dap,
-                      B, T, n, C, md, threads=B * n)
+                      B, T, n, C, md, ctx.kn, threads=B * n)
         dy[..., 8 * n] = dwp.sum(-1)
         dL = dap.sum((0, 1)).to(ctx.L_dtype) if md > 0 else None
-        return dy.to(y.dtype), dL, None, None
+        return dy.to(y.dtype), dL, None, None, None
 
 
-def hmem_fused(y, L, n, mode):
+def hmem_fused(y, L, n, mode, knorm=True):
     """Holographic memory straight from the raw projection y (see MSL2_TMPL
     for the channel layout). Returns r [B, T, n, 4] fp32. L: per-slot decay
     logits [n] (ignored for mode 'none')."""
     if y.device.type == 'mps' and kernel_available():
         if L is None:
             L = y.new_zeros(n, dtype=torch.float32)
-        return HmemFused.apply(y, L, n, mode)
-    return hmem_fused_reference(y, L, n, mode)
+        return HmemFused.apply(y, L, n, mode, knorm)
+    return hmem_fused_reference(y, L, n, mode, knorm)
 
 
 # ---------------------------------------------------------------------------
