@@ -23,6 +23,15 @@ PackedBatchSource) is reused unchanged from opera_lm.
       --packed assets/fineweb_bytes_T1024_4GB --test-pkl \
       assets/fineweb_bytes_T1024_4GB.test.pkl --units-per-byte 1.0 \
       --summary runs_reprs/repr_summary.json --device cuda
+
+--arch mamba trains a pure Mamba byte LM instead (MambaByte-style; the
+mamba_ssm package, CUDA only: pip install mamba-ssm causal-conv1d). Pure
+Mamba blocks -- no attention layers, no MLP blocks -- untied head, vocab
+padded to a multiple of 8 and sliced back to --vocab-size, so the loss is
+over exactly the same 259 byte ids as OPERA and the transformer. --pe is
+ignored. Use --optimizer adamw: Mamba's A_log is a matrix-shaped
+parameter that the Muon split would route to Muon. A_log, D, norms and
+biases get no weight decay (mamba_ssm marks A_log/D _no_weight_decay).
 """
 import argparse
 import json
@@ -46,7 +55,44 @@ from opera_lm.muon import Muon, split_muon_params                # noqa: E402
 from opera_lm.packed import PackedBatchSource                    # noqa: E402
 from opera_lm.reprs import nats_to_bpb                            # noqa: E402
 from opera_lm.train import (get_lr, make_batch_full, count_params,
-                            _eval_batch, _oom_backstop)           # noqa: E402
+                            _eval_batch, _oom_backstop, GpuBatchSource)  # noqa: E402
+
+
+class MambaByteLM(torch.nn.Module):
+    """Pure Mamba LM on bytes (mamba_ssm.MambaLMHeadModel), returning a
+    ONE-ELEMENT LIST of logits like TransformerBaseline, so lm_loss and
+    the evaluation helpers below run on it unchanged."""
+
+    def __init__(self, vocab_size, d, num_layers, d_state=16, expand=2,
+                 version='Mamba1'):
+        super().__init__()
+        from mamba_ssm.models.config_mamba import MambaConfig
+        from mamba_ssm.models.mixer_seq_simple import MambaLMHeadModel
+        cfg = MambaConfig(d_model=d, n_layer=num_layers, vocab_size=vocab_size,
+                          ssm_cfg={'layer': version, 'd_state': d_state,
+                                   'expand': expand},
+                          rms_norm=True, residual_in_fp32=True,
+                          fused_add_norm=True, pad_vocab_size_multiple=8,
+                          tie_embeddings=False)
+        assert not getattr(cfg, 'attn_layer_idx', None), 'no attention layers'
+        assert getattr(cfg, 'd_intermediate', 0) == 0, 'pure Mamba blocks, no MLP'
+        self.m = MambaLMHeadModel(cfg)
+        self.vocab_size = vocab_size
+
+    def forward(self, token_ids, lengths=None):
+        return [self.m(token_ids).logits[..., :self.vocab_size]]
+
+
+def build_model(a, nheads):
+    if a.arch == 'mamba':
+        return MambaByteLM(a.vocab_size, a.d, a.num_layers,
+                           d_state=a.mamba_d_state, expand=a.mamba_expand,
+                           version=a.mamba_version)
+    return TransformerBaseline(a.vocab_size, d=a.d, nheads=nheads,
+                               num_layers=a.num_layers, pe_mode=a.pe,
+                               max_pe_len=min(a.max_len * 4, a.eval_cap),
+                               tie=False, qk_norm=a.qk_norm,
+                               attn_logit_cap=a.attn_logit_cap)
 
 
 @torch.no_grad()
@@ -110,9 +156,14 @@ def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--arm', required=True, help='tag for checkpoints/summary row')
-    p.add_argument('--pe', required=True, choices=['rope', 'nope', 'sin', 'learned'])
-    p.add_argument('--vocab-size', type=int, required=True)
-    p.add_argument('--units-per-byte', type=float, required=True,
+    p.add_argument('--arch', default='transformer', choices=['transformer', 'mamba'])
+    p.add_argument('--pe', default='nope', choices=['rope', 'nope', 'sin', 'learned'],
+                   help='transformer only')
+    p.add_argument('--mamba-version', default='Mamba1', choices=['Mamba1', 'Mamba2'])
+    p.add_argument('--mamba-d-state', type=int, default=16)
+    p.add_argument('--mamba-expand', type=int, default=2)
+    p.add_argument('--vocab-size', type=int, default=None)
+    p.add_argument('--units-per-byte', type=float, default=None,
                    help='1.0 for a byte pool; tokens/raw_bytes for a BPE pool '
                         '(build_fineweb_tokens.py .meta.json)')
     p.add_argument('--d', type=int, default=512)
@@ -123,8 +174,11 @@ def main():
     p.add_argument('--max-len', type=int, default=1024)
     p.add_argument('--eval-cap', type=int, default=2048)
     p.add_argument('--device', default='cuda')
-    p.add_argument('--packed', required=True)
-    p.add_argument('--test-pkl', required=True)
+    p.add_argument('--packed', default=None)
+    p.add_argument('--test-pkl', default=None)
+    p.add_argument('--corpus-pkl', default=None,
+                   help='SimpleWiki corpus pkl ((train, test_short, test_long, V), meta) '
+                        'matching repr_study.py')
     p.add_argument('--out-dir', default=os.environ.get('OPERA_RUNS',
                    os.path.join(ROOT, 'runs_reprs')))
     p.add_argument('--save-every', type=int, default=1000)
@@ -191,29 +245,47 @@ def main():
     arm_dir = os.path.join(a.out_dir, a.arm)
     os.makedirs(arm_dir, exist_ok=True)
 
-    with open(a.test_pkl, 'rb') as f:
-        tp = pickle.load(f)
-    test_short = [c for _, c in tp['test_short']]
-    test_long = [c for _, c in tp['test_long']]
+    if a.corpus_pkl:
+        with open(a.corpus_pkl, 'rb') as f:
+            (train_seqs, test_short, test_long, cp_vocab), meta = pickle.load(f)
+        if a.vocab_size is None:
+            a.vocab_size = int(meta.get('vocab_size', cp_vocab))
+        if a.units_per_byte is None:
+            a.units_per_byte = float(meta.get('units_per_byte', 1.0))
+    else:
+        assert a.packed and a.test_pkl and a.vocab_size is not None and a.units_per_byte is not None, \
+            'need either --corpus-pkl or (--packed, --test-pkl, --vocab-size, --units-per-byte)'
+        with open(a.test_pkl, 'rb') as f:
+            tp = pickle.load(f)
+        test_short = [c for _, c in tp['test_short']]
+        test_long = [c for _, c in tp['test_long']]
+        train_seqs = None
 
     random.seed(a.seed)
     np.random.seed(a.seed)
     torch.manual_seed(a.seed)
 
-    model = TransformerBaseline(a.vocab_size, d=a.d, nheads=nheads,
-                                num_layers=a.num_layers, pe_mode=a.pe,
-                                max_pe_len=min(a.max_len * 4, a.eval_cap),
-                                tie=False, qk_norm=a.qk_norm,
-                                attn_logit_cap=a.attn_logit_cap).to(a.device)
+    assert a.arch == 'transformer' or a.optimizer == 'adamw', \
+        '--arch mamba needs --optimizer adamw (A_log would be routed to Muon)'
+    assert a.arch == 'transformer' or not (a.qk_norm or a.attn_logit_cap
+                                           or a.log_attn_every), \
+        'attention options do not apply to --arch mamba'
+    model = build_model(a, nheads).to(a.device)
     npar = count_params(model)
-    print(f"\n{'=' * 70}\n[{a.arm}] transformer pe={a.pe} d={a.d} "
-          f"nheads={nheads} L={a.num_layers} V={a.vocab_size}: "
-          f"{npar:,} params  qk_norm={a.qk_norm} attn_logit_cap={a.attn_logit_cap}",
-          flush=True)
+    desc = (f"mamba ({a.mamba_version}, d_state={a.mamba_d_state}, "
+            f"expand={a.mamba_expand})" if a.arch == 'mamba' else
+            f"transformer pe={a.pe} nheads={nheads} qk_norm={a.qk_norm} "
+            f"attn_logit_cap={a.attn_logit_cap}")
+    print(f"\n{'=' * 70}\n[{a.arm}] {desc} d={a.d} L={a.num_layers} "
+          f"V={a.vocab_size}: {npar:,} params  optimizer={a.optimizer} "
+          f"lr={a.max_lr:g}" + (f" wd={a.weight_decay:g} beta2={a.beta2:g}"
+                                if a.optimizer == 'adamw' else ''), flush=True)
     attn_log_path = os.path.join(arm_dir, 'attn_logits.jsonl')
     attn_log_f = open(attn_log_path, 'a') if a.log_attn_every > 0 else None
 
-    source = PackedBatchSource(a.packed, a.max_len, a.device, a.seed)
+    source = (GpuBatchSource(train_seqs, a.max_len, a.device, a.seed)
+              if a.corpus_pkl else
+              PackedBatchSource(a.packed, a.max_len, a.device, a.seed))
 
     muon_np, adam_np = split_muon_params(model)
     muon_p = [p for _, p in muon_np]
@@ -225,8 +297,10 @@ def main():
             {'params': adam_p, 'use_muon': False, 'lr': a.max_lr},
         ], lr=a.max_lr)
     else:
-        decay = [p for p in model.parameters() if p.ndim >= 2]
-        no_decay = [p for p in model.parameters() if p.ndim < 2]
+        decay = [p for p in model.parameters()
+                 if p.ndim >= 2 and not getattr(p, '_no_weight_decay', False)]
+        no_decay = [p for p in model.parameters()
+                    if p.ndim < 2 or getattr(p, '_no_weight_decay', False)]
         opt = torch.optim.AdamW([{'params': decay, 'weight_decay': a.weight_decay},
                                  {'params': no_decay, 'weight_decay': 0.0}],
                                 lr=a.max_lr, betas=(0.9, a.beta2), foreach=True)
@@ -368,7 +442,11 @@ def main():
             'weight_decay': a.weight_decay if a.optimizer == 'adamw' else a.muon_wd,
             'beta2': a.beta2 if a.optimizer == 'adamw' else None,
             'ckpt_dir': arm_dir, 'packed': a.packed, 'layers': a.num_layers,
-            'test_pkl': a.test_pkl, 'model': 'transformer', 'pe': a.pe,
+            'test_pkl': a.test_pkl,
+            'model': 'mamba' if a.arch == 'mamba' else 'transformer',
+            'pe': a.pe if a.arch == 'transformer' else None,
+            'mamba': (dict(version=a.mamba_version, d_state=a.mamba_d_state,
+                           expand=a.mamba_expand) if a.arch == 'mamba' else None),
             'qk_norm': a.qk_norm, 'attn_logit_cap': a.attn_logit_cap,
             'attn_log': attn_log_path if a.log_attn_every > 0 else None,
             'extrapolation': {k: v[0] for k, v in extrap.items()},

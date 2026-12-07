@@ -63,12 +63,20 @@ def load_arm(name, vocab_size=259, device='cpu'):
     sd = torch.load(os.path.join(arm_dir, pts[0]), map_location='cpu',
                     weights_only=False)
     sd = sd.get('model', sd)
-    layers = 1 + max(int(k.split('.')[1]) for k in sd
-                     if k.startswith('fusion_gate.') and k.endswith('.weight'))
+    fg_layers = [int(k.split('.')[1]) for k in sd
+                 if k.startswith('fusion_gate.') and k.endswith('.weight')]
+    if fg_layers:
+        layers = 1 + max(fg_layers)
+    else:
+        ln_layers = [int(k.split('.')[1]) for k in sd
+                     if k.startswith(('hmem_k.', 'stream_norm.', 'cross_mlp.'))]
+        layers = 1 + max(ln_layers)
+    arch_kw = _model_kwargs(rs.device_kernels(rs.ARCH.get(name), str(device).split(':')[0]))
+    rot_mode = arch_kw.pop('rot_mode', 'free')
     kw = dict(vocab_size=vocab_size, d=r['d'], nb=r['nb'], num_layers=layers,
-              pe_mode='none', fold_mode='left', rot_mode='free',
+              pe_mode='none', fold_mode='left', rot_mode=rot_mode,
               fold_grade=rs.GRADE.get(name),
-              **_model_kwargs(rs.device_kernels(rs.ARCH.get(name), str(device).split(':')[0])))
+              **arch_kw)
     m = OperaSpinorFenwickTree(**kw)
     m.load_state_dict(sd, strict=True)
     return m.to(device).eval(), kw

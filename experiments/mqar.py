@@ -113,6 +113,13 @@ def _make_batch_2hop(B, T, N, g, device, target):
     return ids.to(device), qmask.to(device), dist.to(device), midt.to(device)
 
 
+def _forward_logits(model, ids_d, lens, head_last_only=True, return_states=False):
+    if isinstance(model, OperaSpinorFenwickTree):
+        return model(ids_d, lens, head_last_only=head_last_only,
+                     return_states=return_states)
+    return model(ids_d, lens)
+
+
 def evaluate(model, T, N, device, n=512, seed=123, control=False, hops=1,
              target='value'):
     g = torch.Generator().manual_seed(seed + N)
@@ -124,7 +131,9 @@ def evaluate(model, T, N, device, n=512, seed=123, control=False, hops=1,
             ids, qm, dist = make_batch(64, T, N, g, 'cpu', hops, target)
             ids_d = ids.to(device)
             lens = torch.full((64,), T, device=device)
-            logits = model(ids_d, lens, head_last_only=True).logits[-1].float().cpu()
+            out = _forward_logits(model, ids_d, lens, head_last_only=True)
+            raw = out[-1] if isinstance(out, list) else out.logits[-1]
+            logits = raw.float().cpu()
             pred = logits.argmax(-1)
             tgt = (torch.roll(ids, 1, dims=1) if control
                    else torch.roll(ids, -1, dims=1))
@@ -240,36 +249,85 @@ def main():
                         'written in the same code as an input token)')
     p.add_argument('--resid', default='blend', choices=['blend', 'add'],
                    help="'add': additive pre-norm residual, 1/sqrt(2L) init")
+    p.add_argument('--hmem-rule', default='hebbian',
+                   choices=['hebbian', 'yaad_l2', 'yaad_huber', 'gdelta'])
+    p.add_argument('--hmem-chunk', type=int, default=16)
+    p.add_argument('--hmem-delta-p', type=int, default=4)
+    p.add_argument('--hmem-delta-beta-max', type=float, default=1.0)
+    p.add_argument('--hmem-cms', default='',
+                   help="dyadic banks as '0:32,3:16,6:16' (empty = off)")
+    p.add_argument('--hmem-key-src', default='current', choices=['current', 'prefix'])
+    p.add_argument('--hmem-rank', type=int, default=0)
+    p.add_argument('--hmem-fg-rank', type=int, default=0)
+    p.add_argument('--arch', default='opera', choices=['opera', 'transformer'])
+    p.add_argument('--node-product', default='quaternion',
+                   choices=['quaternion', 'none'])
+    p.add_argument('--stream-conv', type=int, default=0)
+    p.add_argument('--trim-fusion-gate', action='store_true')
+    p.add_argument('--nheads', type=int, default=0,
+                   help='transformer attention heads (default max(1, d // 64))')
     args = p.parse_args()
+    hmem_cms = (tuple(tuple(int(x) for x in part.split(':'))
+                      for part in args.hmem_cms.split(',') if part)
+                if args.hmem_cms else None)
     dev = args.device
     vocab = VOCAB + (NM if args.hops == 2 else 0)
     torch.manual_seed(args.seed)
-    model = OperaSpinorFenwickTree(
-        vocab_size=vocab, d=args.d, nb=args.d // 4, num_layers=args.layers,
-        pe_mode='none', fold_mode='left', rot_mode='free',
-        head_mode='stream', fold_impl='downsweep',
-        use_metal=(dev == 'mps'), hmem_nb=args.hmem_nb,
-        hmem_decay=args.hmem_decay, hmem_conv=args.hmem_conv,
-        tie=args.tie, resid_mode=args.resid, hmem_chain=args.hmem_chain,
-        resid_init_scale=('auto' if args.resid == 'add' else None)).to(dev)
-    mu, ad = split_muon_params(model, ('fusion_gate',))
-    probe = None
-    if args.mid_probe:
-        probe = torch.nn.Linear(model.head.in_features if hasattr(model, 'head')
-                                and hasattr(model.head, 'in_features') else args.d,
-                                vocab).to(dev)
-    opt = Muon([{'params': [q for _, q in mu], 'names': [n for n, _ in mu],
-                 'use_muon': True, 'lr': 0.02, 'weight_decay': 0.01},
-                {'params': [q for _, q in ad] + (list(probe.parameters()) if probe else []),
-                 'use_muon': False, 'lr': 1e-3}],
-               lr=1e-3)
+    if args.arch == 'transformer':
+        sys.path.insert(0, os.path.join(ROOT, 'opera-chat'))
+        from opera_transformer_baseline_v2 import TransformerBaseline
+        nh = args.nheads or max(1, args.d // 64)
+        model = TransformerBaseline(
+            vocab, d=args.d, nheads=nh, num_layers=args.layers,
+            pe_mode='rope', max_pe_len=args.T, tie=args.tie,
+            qk_norm=True).to(dev)
+        decay = [q for n, q in model.named_parameters()
+                 if q.ndim >= 2 and not getattr(q, '_no_weight_decay', False)
+                 and 'emb' not in n.lower()]
+        no_decay = [q for n, q in model.named_parameters()
+                    if not (q.ndim >= 2 and not getattr(q, '_no_weight_decay', False)
+                            and 'emb' not in n.lower())]
+        opt = torch.optim.AdamW([{'params': decay, 'weight_decay': 0.1},
+                                 {'params': no_decay, 'weight_decay': 0.0}],
+                                lr=3e-3, betas=(0.9, 0.95), foreach=True)
+        probe = None
+    else:
+        model = OperaSpinorFenwickTree(
+            vocab_size=vocab, d=args.d, nb=args.d // 4, num_layers=args.layers,
+            pe_mode='none', fold_mode='left', rot_mode='free',
+            head_mode='stream', fold_impl='downsweep',
+            use_metal=(dev == 'mps'), hmem_nb=args.hmem_nb,
+            hmem_decay=args.hmem_decay, hmem_conv=args.hmem_conv,
+            hmem_rule=args.hmem_rule, hmem_chunk=args.hmem_chunk,
+            hmem_cms=hmem_cms,
+            hmem_key_src=args.hmem_key_src, hmem_rank=args.hmem_rank,
+            hmem_fg_rank=args.hmem_fg_rank,
+            hmem_delta_p=args.hmem_delta_p,
+            hmem_delta_beta_max=args.hmem_delta_beta_max,
+            node_product=args.node_product, stream_conv=args.stream_conv,
+            trim_fusion_gate=args.trim_fusion_gate,
+            tie=args.tie, resid_mode=args.resid, hmem_chain=args.hmem_chain,
+            resid_init_scale=('auto' if args.resid == 'add' else None)).to(dev)
+        mu, ad = split_muon_params(model, ('fusion_gate',))
+        probe = None
+        if args.mid_probe:
+            probe = torch.nn.Linear(model.head.in_features if hasattr(model, 'head')
+                                    and hasattr(model.head, 'in_features') else args.d,
+                                    vocab).to(dev)
+        opt = Muon([{'params': [q for _, q in mu], 'names': [n for n, _ in mu],
+                     'use_muon': True, 'lr': 0.02, 'weight_decay': 0.01},
+                    {'params': [q for _, q in ad] + (list(probe.parameters()) if probe else []),
+                     'use_muon': False, 'lr': 1e-3}],
+                   lr=1e-3)
+    n_params = sum(q.numel() for q in model.parameters())
     base_lr = [grp['lr'] for grp in opt.param_groups]
     g = torch.Generator().manual_seed(args.seed + 1)
     warm = 200
     t0 = time.time()
-    print(f"[{args.tag}] OPERA d={args.d} L={args.layers} hmem={args.hmem_nb} "
-          f"decay={args.hmem_decay} conv={args.hmem_conv} T={args.T} "
-          f"pairs={args.pairs} vocab={vocab} steps={args.steps} "
+    print(f"[{args.tag}] arch={args.arch} d={args.d} L={args.layers} params={n_params:,} "
+          f"hmem={args.hmem_nb} decay={args.hmem_decay} conv={args.hmem_conv} "
+          f"nprod={args.node_product} sconv={args.stream_conv} trimfg={args.trim_fusion_gate} "
+          f"T={args.T} pairs={args.pairs} vocab={vocab} steps={args.steps} "
           f"hops={args.hops} target={args.target}", flush=True)
     for step in range(args.steps):
         f = (step + 1) / warm if step < warm else \
@@ -282,12 +340,18 @@ def main():
         lens = torch.full((args.batch,), args.T, device=dev)
         with torch.autocast(dev if dev != 'cpu' else 'cpu', dtype=torch.bfloat16,
                             enabled=(dev != 'cpu')):
-            out = model(ids, lens, head_last_only=args.mid_aux <= 0,
-                        return_states=probe is not None)
-            all_logits = out.logits
-            logits = all_logits[-1]
-            mid_logits = (probe(out.states[0].float()) if probe is not None
-                          else all_logits[0])
+            out = _forward_logits(model, ids, lens,
+                                  head_last_only=args.mid_aux <= 0,
+                                  return_states=probe is not None)
+            if isinstance(out, list):
+                all_logits = out
+                logits = out[-1]
+                mid_logits = out[0]
+            else:
+                all_logits = out.logits
+                logits = all_logits[-1]
+                mid_logits = (probe(out.states[0].float()) if probe is not None
+                              else all_logits[0])
         tgt = (torch.roll(ids, 1, dims=1) if args.control
                else torch.roll(ids, -1, dims=1))
         loss = F.cross_entropy(logits.float()[qm], tgt[qm])
@@ -302,9 +366,19 @@ def main():
                      if args.mid_aux > 0 else '')
             print(f"  step {step:5d}  query loss {loss.item():.3f}  {extra}"
                   f"({time.time() - t0:.0f}s)", flush=True)
-    res = {'tag': args.tag, 'd': args.d, 'layers': args.layers, 'T': args.T,
+    res = {'tag': args.tag, 'arch': args.arch, 'params': n_params,
+           'd': args.d, 'layers': args.layers, 'T': args.T,
            'hmem_nb': args.hmem_nb, 'hmem_decay': args.hmem_decay,
-           'hmem_conv': args.hmem_conv, 'hops': args.hops,
+           'hmem_conv': args.hmem_conv, 'hmem_rule': args.hmem_rule,
+           'hmem_chunk': args.hmem_chunk,
+           'hmem_cms': (list(map(list, hmem_cms)) if hmem_cms else None),
+           'hmem_key_src': args.hmem_key_src, 'hmem_rank': args.hmem_rank,
+           'hmem_fg_rank': args.hmem_fg_rank,
+           'hmem_delta_p': args.hmem_delta_p,
+           'hmem_delta_beta_max': args.hmem_delta_beta_max,
+           'node_product': args.node_product, 'stream_conv': args.stream_conv,
+           'trim_fusion_gate': args.trim_fusion_gate,
+           'hops': args.hops,
            'target': args.target, 'seed': args.seed,
            'tie': args.tie, 'resid': args.resid, 'mid_aux': args.mid_aux, 'mid_probe': args.mid_probe, 'hmem_chain': args.hmem_chain,
            'steps': args.steps, 'results': {}}
@@ -315,7 +389,7 @@ def main():
         res['results'][N] = {'acc': acc, 'by_distance': bd, 'one_over_N': 1 / N}
         print(f"  N={N:3d}  acc {acc:.3f}   (1/N = {1 / N:.3f})   by key->query distance: "
               + " ".join(f"[{k},...):{v:.2f}" for k, v in bd.items()), flush=True)
-    if args.diag and args.hops == 2:
+    if args.diag and args.hops == 2 and args.arch == 'opera':
         res['key_diag'] = {N: key_diagnostic(model, args.T, N, dev)
                            for N in (4, 16)}
     if args.save:

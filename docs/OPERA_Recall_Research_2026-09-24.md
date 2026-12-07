@@ -882,7 +882,7 @@ BPB. About 6.6 GPU-hours in total.
 - One seed, so +1.5% is inside plausible noise. But depth shows no gain,
   so width stays the scaling axis.
 
-**Length.** The 1025–2048-byte FineWeb test is 0.98–0.99× in-length at
+**Length.** The 1025–2048-byte FineWeb test is 0.97–0.99× in-length at
 every rung. Position-free extrapolation holds with scale.
 
 **Caveat found afterwards (2026-10-01): frozen rotations on CUDA.**
@@ -893,8 +893,13 @@ every rung. Position-free extrapolation holds with scale.
 - Cause: the kernel was called through an `autograd.Function`, so dynamo
   traced into the Triton launches and lost the backward's `dv0/dv1/fv`
   buffers.
-- So every ladder rung trained with those parameters fixed at their
-  near-identity initialization.
+- So every ladder rung trained with those parameters receiving zero
+  gradient — and a post-run checkpoint audit (§8h) showed that because
+  Muon still applied decoupled weight decay (`0.01`) to zero-gradient
+  tensors, `rot_free` did not remain near identity: `|R|_F` decayed
+  exponentially toward zero across the wider rungs (`0.0095` at 77M,
+  `0.0031` at 172M, `0.0000` at 385M), silencing the compose node's
+  vector channels at scale.
 - The curve above is a valid measurement of *that* model, but not of
   full OPERA. With trained rotations the loss can only be equal or better.
 - Fix: the kernels are now `torch.library` custom ops, which the
@@ -991,6 +996,148 @@ since the divergence happened at d3072, not at a toy size.
 custom op or the warmup; it is deliberately left on the proven
 (frozen-`rot_free`, gradient-guarded) path for the rest of this run. The
 fix above is for the *next* long run.
+
+## 8g. Root cause found for the non-finite losses at width: fp32 tanh
+overflow in the Triton activation kernel (2026-10-01)
+
+The sporadic NaNs in §8e/§8f are not (only) an optimizer-stability
+question. `triton_kernel.py`'s fused activation computed
+
+    tanh(x) = (e − 1)/(e + 1),  e = exp(2x)
+
+in fp32. `exp(2x)` overflows to `inf` at **x ≈ 44.36**, and
+`(inf−1)/(inf+1) = inf/inf = nan` — in the FORWARD kernel as well as the
+backward. The eager fallback and the Metal kernel use `torch.tanh` /
+hardware `tanh` (stable), so Mac, CPU and eager runs can never see it;
+only the CUDA Triton path has the bug.
+
+**Why it only appears at width — and matches every observation.** The
+activation's input is the compose node's LayerNorm output
+(`comp_norm`, affine), whose components are bounded by √d (one component
+carrying the whole vector's energy). Against the 44.36 threshold:
+
+| width | √d (init bound) | verdict |
+|---|---|---|
+| ≤ 1536 | ≤ 39.2 | overflow architecturally impossible |
+| 2048 | 45.3 | needs a 96%-energy outlier → once in 29k steps (§8e: step 29,224) ✓ |
+| 3072 | 55.4 | needs 64% → an order of magnitude likelier, and the trained affine gain pushes further ✓ (escalating rate, §8f) |
+
+The test suite missed it because its activation test fed `randn` values
+(~N(0,1)) — nothing anywhere near 44.
+
+**Fix (in `opera_lm/triton_kernel.py`, same day):** the overflow-safe
+form, exact for every representable x, portable across triton versions
+(no `tl.tanh` needed):
+
+- forward: `z = exp(−2|x|) ∈ (0,1]`, `tanh(x) = ±(1−z)/(1+z)`
+- backward: `1 − tanh²(x) = 4z/(1+z)²` (same value, no cancellation)
+
+Verified locally (Mac, fp32 semantics identical to the GPU): the stable
+form matches `torch.tanh` to 6.0e-8 forward and 1.8e-7 derivative over a
+201k-point sweep of [−80, 80] ∪ magnitudes 1e-6…1e37, all finite, where
+the old form is nan for |x| ≥ 44.4. A regression test (4b: extreme
+pre-activations through the real kernel, finiteness + exactness) is part
+of `python -m opera_lm.triton_kernel --test`, which notebook section 2
+already runs — **the kernel change itself still needs that first A100
+`--test` pass before any budget is spent on it** (it is CPU-verified
+only, like everything else in this section until re-run).
+
+**What this changes about §8f's reading.** The custom-op run's
+divergence from step 147 and the d3072 non-finite-gradient spikes now
+have a second, mechanical candidate cause — the overflow was present in
+every CUDA run regardless of code path, and its rate rises with width
+exactly as observed. The Muon-fresh-parameter hypothesis is not
+retired, but it is no longer needed to explain the NaNs. Verification
+order on the next A100 session: (1) notebook section 2 (`--test`, now
+includes 4b); (2) `verify_rotfree_fix.py`; (3) a short smoke at the
+actual d3072 width before restarting the 18h run. The existing
+skip-guards stay as the backstop either way.
+
+## 8h. Post-run CUDA audit: rot_free decay to zero, 385M flagship test, and standard-recipe byte transformer (2026-11)
+
+Follow-up checks in `colab/OPERA_Figures.ipynb` (§6–§7) resolved the
+open CUDA questions and completed the primary byte-transformer control:
+
+1. **Compiled CUDA gradient check (`OPERA_Figures.ipynb` §6a):** After
+   the `torch.library` custom-op fix, `experiments/device_check.py
+   --device cuda` passes both eager (`max rel grad err 6.70e-05` on
+   `comp_norm.1.bias`) and compiled (`max rel grad err 6.28e-05` on
+   `blend_gate.0.0.weight`), with loss `5.726635` matching CPU.
+2. **385M flagship out-of-fit test (`fw_d4608_L2_r20`, §6b–6c):**
+   384.8M parameters, `d4608 × L2`, 86,497 steps, trained on a fresh
+   ~10 GB FineWeb-Edu byte pool with the fixed overflow-safe Triton tanh
+   kernel (`§8g`): **0 non-finite skips** (`nan_skips 0`, final loss
+   `0.9426`, in-length PPL `2.3253`). At compute `C = 1.78e19` FLOPs
+   (25× the largest fitted rung), the 5-rung width law
+   (`BPB = 1.084 + 118·C^−0.1463`, rmse `0.0025`) predicted `1.2644` BPB;
+   measured BPB is **1.2279** on the ladder's held-out set (−2.9% below
+   the law) and **1.2174** on its own pool's held-out set. Refitting
+   across all six `r20` width rungs gives `BPB = 0.879 + 30.6·C^−0.1008`
+   (rmse `0.0051`).
+3. **`rot_free` weight-norm audit (§6d):** Because `opera_lm/muon.py`
+   applies decoupled weight decay (`p.mul_(1 - lr * wd)`, `wd=0.01`)
+   whenever `p.grad is not None` — including all-zero gradient tensors
+   from the pre-fix `autograd.Function` wrapper — the per-block 3×3 maps
+   decayed exponentially toward zero with training steps rather than
+   remaining near their `I + N(0, 0.1²)` initialization (`|R|_F ~ 1.75`,
+   `diag ~ 1.00`, `offdiag std ~ 0.10`):
+
+   | run | `\|R\|_F` mean | `\|R − I\|_F` mean | `diag` mean | `offdiag` std |
+   |---|---|---|---|---|
+   | `fw_d512_L2_r20` | 1.2485 | 0.5391 | 0.7114 | 0.0711 |
+   | `fw_d768_L2_r20` | 0.8263 | 0.9266 | 0.4707 | 0.0477 |
+   | `fw_d1024_L2_r20` | 0.4678 | 1.2726 | 0.2666 | 0.0266 |
+   | `fw_d1024_L4_r20` | 0.1384 | 1.5956 | 0.0788 | 0.0078 |
+   | `fw_d1536_L2_r20` | 0.0917 | 1.6416 | 0.0523 | 0.0052 |
+   | `fw_d2048_L2_r20` | 0.0095 | 1.7227 | 0.0054 | 0.0005 |
+   | `fw_d3072_L2_r28` | 0.0031 | 1.7290 | 0.0018 | 0.0002 |
+   | `fw_d4608_L2_r20` | 0.0000 | 1.7321 | 0.0000 | 0.0000 |
+
+   From `d2048` upward, all three vector channels (`v0, v1, v0 × v1, fv`)
+   therefore vanished, leaving only the scalar tree path, LayerNorm
+   bias, holographic memory, and cross-MLP active.
+4. **Standard-recipe byte transformer at d1024 (`tfb_d1024_L2_r20_std`, §7):**
+   25.7M parameters (`RoPE + QK-norm + AdamW`, lr `1e-3`, wd `0.1` on
+   matrices, betas `(0.9, 0.95)`, gradient skip guard), trained for the
+   same 17,351 steps × B32 on the 4 GB FineWeb-Edu pool as
+   `tfb_d1024_L2_r20_qknorm`. Result: **0 non-finite skips**, held-out
+   **1.4367 BPB** (vs OPERA 19.4M `1.5134`, OPERA's 5-rung law
+   prediction ~`1.482` at matched compute, and OPERA-recipe NoPE+QK-norm
+   `1.9743`). On the 600-document × 4,096-byte position curve:
+   `1.3763 (1.000×) → 1.3737 (0.998×) → 1.4569 (1.059×)` vs OPERA 19M's
+   `1.4495 (1.000×) → 1.4356 (0.990×) → 1.4594 (1.007×)`.
+
+## 8i. Depth study, optimizer arms, and the geometric-product ablation (2026-11)
+
+Controlled eager-MPS follow-up runs on Simple English Wikipedia bytes
+(T=1024, additive pre-norm residual with `1/√(2L)` init, gated memory
+`d/4`, where `rot_free` receives full gradients; recorded in
+`runs_reprs/repr_summary.json`):
+
+1. **Geometric-product ablation (`node_product`, d512×L2, 4.87M params, 3 seeds, 3,000 steps):**
+   - `quat` (Hamilton / Clifford product): `1.8416` / `1.8298` / `1.8353` (**mean 1.8356**)
+   - `hadamard` (scaled componentwise control): `1.8355` / `1.8246` / `1.8286` (**mean 1.8296**)
+   - **`none` (no product, `g2 = 0`):** `1.8183` / `1.8147` / `1.8130` (**mean 1.8153**, −0.0203 BPB vs `quat`, winning all three seeds)
+   This falsifies the Clifford geometric product as the load-bearing
+   mechanism for byte-level LM BPB at d512.
+2. **Aux-loss annealing and parameter-matched depth (`aux_anneal_frac=0.5`):**
+   - At 4.87M (3,000 steps, 2-seed means): unannealed L=2 `1.8629` vs
+     L=4 `1.8812`; annealed L=2 `1.8357` vs L=4 `1.8290`.
+   - At 9.48M (`dp4_d512_ann` vs `dp2_d720_ann`): parity at 3,000 steps
+     (`1.7835` vs `1.7830`, 2-seed means) and at 9,000 steps (`1.6152` vs
+     `1.6196`, seed 42).
+3. **SOAP vs Muon and other documented nulls (d512×L2 annealed baseline unless noted):**
+   - `SOAP` (`lr=3e-3`) beats Muon at 3,000 steps (`1.8181 / 1.8113 / 1.8187`,
+     mean `1.8160` vs `1.8356`), but converges to parity by 9,000 steps
+     (`1.6722` vs `1.6720` on a20k; `1.7461` vs `1.7496` on the full pool).
+   - Nulls at 3,000 steps: `hmem_key_norm='global'` (`1.8460`),
+     `product_scale='balanced'` (`1.8330`), `rot_opt='adamw'` (`1.8459`),
+     `rot_opt='rotor'` (`1.8487`), `frame_mode='linear'` at L=4 (`1.8287`
+     2-seed mean vs `1.8290`), `stream_conv=4` (`1.8240` at L=2, `1.8203`
+     at L=4, 2-seed means), `ctx_trace=(32, 128, 512)` on SOAP
+     (`1.8168` vs `1.8181`), and explicit `rot_free` freeze in eager MPS
+     (`b2m_hmem128_gated_rotfrz`: `1.8599` / `2.0833`, mean `1.9716` vs
+     `1.8676` un-frozen).
 
 ## 6. Sources
 

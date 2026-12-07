@@ -411,17 +411,31 @@ for _sfx in ('', '_s43', '_s44'):
             # names so the 3000-step results are kept
             ('dp4_d512_ann_9k', 512, 4, dict(aux_anneal_frac=0.5)),
             ('dp2_d720_ann_9k', 720, 2, dict(aux_anneal_frac=0.5)),
+            # Muon vs SOAP at 3x the steps (run with --steps 9000)
+            ('dp2_d512_ann_9k', 512, 2, dict(aux_anneal_frac=0.5)),
+            # the same pair on the full pool, so no sequence repeats (run with
+            # --packed assets/packed_bytes_T1024_all --steps 9000)
+            ('dp2_d512_ann_9kfull', 512, 2, dict(aux_anneal_frac=0.5)),
             # change of frame: the previous layer's update rotates each leaf
             ('dp4_d364_ann_frl', 364, 4, dict(aux_anneal_frac=0.5, frame_mode='linear')),
             ('dp4_d364_ann_frb', 364, 4, dict(aux_anneal_frac=0.5, frame_mode='block')),
             # memory keys as scaled rotors (normalized over all slots)
             ('dp2_d512_ann_kg', 512, 2, dict(aux_anneal_frac=0.5, hmem_key_norm='global')),
             # scale-balanced geometric product (geometric-mean magnitude)
-            ('dp2_d512_ann_pb', 512, 2, dict(aux_anneal_frac=0.5, product_scale='balanced'))):
+            ('dp2_d512_ann_pb', 512, 2, dict(aux_anneal_frac=0.5, product_scale='balanced')),
+            # slow context trace: running means of the stream at fixed
+            # half-lives (bytes), zero-init per-channel gains
+            ('dp2_d512_ann_ctx', 512, 2, dict(aux_anneal_frac=0.5, ctx_trace=(32, 128, 512))),
+            # node ablation, retrained: no product / a non-geometric
+            # bilinear term (componentwise product) in its place
+            ('dp2_d512_ann_noprod', 512, 2, dict(aux_anneal_frac=0.5, node_product='none')),
+            ('dp2_d512_ann_hadprod', 512, 2, dict(aux_anneal_frac=0.5, node_product='hadamard'))):
         _n = _nm + _sfx
+        _dp_kw = {**_DP, 'hmem_nb': _d // 4, **_extra}
+        ARCH.setdefault(_n, _dp_kw)
         RECIPE[_n] = dict(optimizer='muon', muon_lr=0.02,
                           muon_include='fusion_gate', muon_wd=0.01,
-                          hmem_nb=_d // 4, **_DP, **_extra)
+                          **_dp_kw)
         # SOAP instead of Muon on the same matrix groups, three learning
         # rates around the reference default (3e-3)
         if _nm == 'dp2_d512_ann':
@@ -439,6 +453,11 @@ for _sfx in ('', '_s43', '_s44'):
                     RECIPE[_m] = dict(RECIPE[_base], rot_opt=_ro)
                     ARMS[_m] = ('bytes', 1024, _d, _d // 4)
                     LAYERS[_m] = _L
+        if _nm in ('dp2_d512_ann_ctx', 'dp2_d512_ann_9k', 'dp2_d512_ann_9kfull'):
+            _m = f"dp2_d512_ann_soap3e3_{_nm.rsplit('_', 1)[1]}{_sfx}"
+            RECIPE[_m] = dict(RECIPE[_n], matrix_opt='soap', muon_lr=3e-3)
+            ARMS[_m] = ('bytes', 1024, _d, _d // 4)
+            LAYERS[_m] = _L
         ARMS[_n] = ('bytes', 1024, _d, _d // 4)
         LAYERS[_n] = _L
     # ROTATIONS: the b2m_hmem128_gated recipe with the per-block 3x3 maps
@@ -451,6 +470,225 @@ for _sfx in ('', '_s43', '_s44'):
                       use_metal=True, hmem_nb=128, hmem_decay='gated',
                       freeze_substr='rot_free')
     ARMS[_n] = ('bytes', 1024, 512, 128)
+    # MIRAS / Nested Learning Stage-1 arms (docs/OPERA_MIRAS_CMS_prereg.md):
+    # single-variable on dp2_d512_ann across paired seeds 42/43/44.
+    for _nm, _extra in (
+            ('mc_off', {}),
+            ('mc_hebb_nb168', dict(hmem_nb=168)),
+            ('mc_yaad_l2', dict(hmem_rule='yaad_l2', hmem_chunk=16)),
+            ('mc_yaad_huber', dict(hmem_rule='yaad_huber', hmem_chunk=16)),
+            ('mc_cms_036', dict(hmem_cms=((0, 64), (3, 32), (6, 32)))),
+            ('sk_prefix', dict(hmem_key_src='prefix')),
+            ('sk_fact512', dict(hmem_nb=512, hmem_rank=96, hmem_fg_rank=64)),
+            ('sk_hebb160', dict(hmem_nb=160)),
+            ('sk_cms_128_16_16', dict(hmem_nb=160, hmem_cms=((0, 128), (3, 16), (6, 16)))),
+            ('stk_np_hebb160', dict(node_product='none', hmem_nb=160)),
+            ('stk_np_cms', dict(node_product='none', hmem_nb=160,
+                                hmem_cms=((0, 128), (3, 16), (6, 16)))),
+            ('stk_np_cms_sc4', dict(node_product='none', hmem_nb=160,
+                                    hmem_cms=((0, 128), (3, 16), (6, 16)),
+                                    stream_conv=4))):
+        _m = _nm + _sfx
+        _kw = {**_DP, 'hmem_nb': 128, **_extra}
+        ARCH[_m] = _kw
+        RECIPE[_m] = dict(optimizer='muon', muon_lr=0.02,
+                          muon_include='fusion_gate', muon_wd=0.01,
+                          aux_anneal_frac=0.5, **_kw)
+        ARMS[_m] = ('bytes', 1024, 512, 128)
+        LAYERS[_m] = 2
+    for _nm, _d, _L, _extra in (
+            ('s2_d512_L4_np_hebb160_sc4', 512, 4,
+             dict(node_product='none', hmem_nb=160, stream_conv=4)),
+            ('s2_d512_L4_stk', 512, 4,
+             dict(node_product='none', hmem_nb=160,
+                  hmem_cms=((0, 128), (3, 16), (6, 16)), stream_conv=4)),
+            ('s2_d720_L2_np_hebb228_sc4', 720, 2,
+             dict(node_product='none', hmem_nb=228, stream_conv=4)),
+            ('s2_d720_L2_stk', 720, 2,
+             dict(node_product='none', hmem_nb=228,
+                  hmem_cms=((0, 180), (3, 24), (6, 24)), stream_conv=4))):
+        _m = _nm + _sfx
+        _kw = {**_DP, 'hmem_nb': _d // 4, **_extra}
+        ARCH[_m] = _kw
+        RECIPE[_m] = dict(optimizer='muon', muon_lr=0.02,
+                          muon_include='fusion_gate', muon_wd=0.01,
+                          aux_anneal_frac=0.5, **_kw)
+        ARMS[_m] = ('bytes', 1024, _d, _d // 4)
+        LAYERS[_m] = _L
+    # Macro-Block & Readout Study (docs/OPERA_MacroBlock_prereg.md, Stage 1a):
+    for _nm, _extra in (
+            ('mb_base', dict(node_product='none', hmem_nb=160, stream_conv=4)),
+            ('mb_ctrl_57m', dict(node_product='none', hmem_nb=208, stream_conv=4,
+                                 trim_fusion_gate=True)),
+            ('mb_split_swiglu', dict(node_product='none', hmem_nb=160, stream_conv=4,
+                                     block_mode='split', ffn_type='swiglu',
+                                     ffn_dim=576, trim_fusion_gate=True)),
+            ('mb_og_norm', dict(node_product='none', hmem_nb=160, stream_conv=4,
+                                hmem_in_norm=True, hmem_out_gate=True,
+                                trim_fusion_gate=True)),
+            ('mb_qresid', dict(node_product='none', hmem_nb=160, stream_conv=4,
+                               hmem_in_norm=True, hmem_q_mode='resid',
+                               trim_fusion_gate=True))):
+        _m = _nm + _sfx
+        _kw = {**_DP, **_extra}
+        ARCH[_m] = _kw
+        RECIPE[_m] = dict(optimizer='muon', muon_lr=0.02,
+                          muon_include='fusion_gate', muon_wd=0.01,
+                          aux_anneal_frac=0.5, **_kw)
+        ARMS[_m] = ('bytes', 1024, 512, 128)
+        LAYERS[_m] = 2
+    # Iso-Parameter hmem_nb Allocation & Saturation Study
+    # (docs/OPERA_MemAlloc_prereg.md):
+    for _nm, _d, _extra in (
+            ('ma_d448_h292', 448,
+             dict(node_product='none', hmem_nb=292, stream_conv=4,
+                  trim_fusion_gate=True)),
+            ('ma_d384_h400', 384,
+             dict(node_product='none', hmem_nb=400, stream_conv=4,
+                  trim_fusion_gate=True)),
+            ('ma_d384_h400_pool', 384,
+             dict(node_product='none', hmem_nb=400, stream_conv=4,
+                  trim_fusion_gate=True)),
+            ('ma_d320_h536', 320,
+             dict(node_product='none', hmem_nb=536, stream_conv=4,
+                  trim_fusion_gate=True)),
+            ('ma_d384_h384_split', 384,
+             dict(node_product='none', hmem_nb=384, stream_conv=4,
+                  trim_fusion_gate=True, block_mode='split',
+                  ffn_type='swiglu', ffn_dim=448)),
+            ('ma_d512_h320', 512,
+             dict(node_product='none', hmem_nb=320, stream_conv=4,
+                  trim_fusion_gate=True))):
+        _m = _nm + _sfx
+        _kw = {**_DP, **_extra}
+        ARCH[_m] = _kw
+        RECIPE[_m] = dict(optimizer='muon', muon_lr=0.02,
+                          muon_include='fusion_gate', muon_wd=0.01,
+                          aux_anneal_frac=0.5, **_kw)
+        ARMS[_m] = ('bytes', 1024, _d, _d // 4)
+        LAYERS[_m] = 2
+    # Small-Block Selective-Erase Gated Delta-Rule Study
+    # (docs/OPERA_GDelta_prereg.md):
+    for _nm, _extra in (
+            ('gd_p4_h372', dict(node_product='none', hmem_nb=372,
+                                stream_conv=4, trim_fusion_gate=True,
+                                hmem_rule='gdelta', hmem_delta_p=4,
+                                hmem_delta_beta_max=1.0)),
+            ('gd_p4_h372_b2', dict(node_product='none', hmem_nb=372,
+                                   stream_conv=4, trim_fusion_gate=True,
+                                   hmem_rule='gdelta', hmem_delta_p=4,
+                                   hmem_delta_beta_max=2.0)),
+            ('gd_p8_h200', dict(node_product='none', hmem_nb=200,
+                                stream_conv=4, trim_fusion_gate=True,
+                                hmem_rule='gdelta', hmem_delta_p=8,
+                                hmem_delta_beta_max=1.0)),
+            ('gd_p8_h200_b2', dict(node_product='none', hmem_nb=200,
+                                   stream_conv=4, trim_fusion_gate=True,
+                                   hmem_rule='gdelta', hmem_delta_p=8,
+                                   hmem_delta_beta_max=2.0))):
+        for _tag_sfx in ('', '_pool'):
+            _m = _nm + _tag_sfx + _sfx
+            _kw = {**_DP, **_extra}
+            ARCH[_m] = _kw
+            RECIPE[_m] = dict(optimizer='muon', muon_lr=0.02,
+                              muon_include='fusion_gate', muon_wd=0.01,
+                              aux_anneal_frac=0.5, **_kw)
+            ARMS[_m] = ('bytes', 1024, 384, 96)
+            LAYERS[_m] = 2
+    # Two-Part Falsification Study (docs/OPERA_Falsify_Tree_and_RoPE_prereg.md):
+    for _nm, _extra in (
+            ('gd_notree_h200', dict(tree_mode='off', node_product='none',
+                                    hmem_nb=200, stream_conv=4,
+                                    trim_fusion_gate=False, hmem_rule='gdelta',
+                                    hmem_delta_p=8, hmem_delta_beta_max=1.0)),
+            ('gd_notree_h215', dict(tree_mode='off', node_product='none',
+                                    hmem_nb=215, stream_conv=4,
+                                    trim_fusion_gate=False, hmem_rule='gdelta',
+                                    hmem_delta_p=8, hmem_delta_beta_max=1.0)),
+            ('gd_p8_h200_pool_9k', dict(node_product='none', hmem_nb=200,
+                                        stream_conv=4, trim_fusion_gate=True,
+                                        hmem_rule='gdelta', hmem_delta_p=8,
+                                        hmem_delta_beta_max=1.0))):
+        _m = _nm + _sfx
+        _kw = {**_DP, **_extra}
+        ARCH[_m] = _kw
+        RECIPE[_m] = dict(optimizer='muon', muon_lr=0.02,
+                          muon_include='fusion_gate', muon_wd=0.01,
+                          aux_anneal_frac=0.5, **_kw)
+        ARMS[_m] = ('bytes', 1024, 384, 96)
+        LAYERS[_m] = 2
+    # GDelta-v2 Architectural Bottleneck Sweep (docs/OPERA_GDelta_v2_prereg.md, Stage 1a):
+    _GD2_BASE = dict(node_product='none', stream_conv=4, trim_fusion_gate=True,
+                     hmem_rule='gdelta', hmem_delta_p=8, hmem_delta_beta_max=1.0)
+    for _nm, _d, _L, _arch_ex, _rec_ex in (
+            ('gd2_p16_h104', 384, 2, dict(hmem_nb=104, hmem_delta_p=16), {}),
+            ('gd2_p32_h53',  384, 2, dict(hmem_nb=53,  hmem_delta_p=32), {}),
+            ('gd2_hconv4',   384, 2, dict(hmem_nb=199, hmem_conv=4), {}),
+            ('gd2_qgated',   384, 2, dict(hmem_nb=153, hmem_q_mode='gated_resid'), {}),
+            ('gd2_L3_d320',  320, 3, dict(hmem_nb=159), {}),
+            ('gd2_so3',      384, 2, dict(hmem_nb=200, rot_mode='so3'), {}),
+            ('gd2_noaux',    384, 2, dict(hmem_nb=200), dict(aux_weight=0.0))):
+        _m = _nm + _sfx
+        _kw = {**_DP, **_GD2_BASE, **_arch_ex}
+        ARCH[_m] = _kw
+        RECIPE[_m] = dict(optimizer='muon', muon_lr=0.02,
+                          muon_include='fusion_gate', muon_wd=0.01,
+                          aux_anneal_frac=0.5, **_kw, **_rec_ex)
+        ARMS[_m] = ('bytes', 1024, _d, _d // 4)
+        LAYERS[_m] = _L
+    # GDelta-v3 Deep Structural Bottleneck Sweep (docs/OPERA_GDelta_v3_Structural_prereg.md):
+    for _nm, _arch_ex in (
+            ('gd3_clean_split', dict(hmem_nb=200, block_mode='clean_split',
+                                     ffn_type='swiglu', ffn_dim=384)),
+            ('gd3_tree_cond',   dict(hmem_nb=200, hmem_in_norm=True,
+                                     hmem_tree_cond=True)),
+            ('gd3_headnorm_og', dict(hmem_nb=153, hmem_in_norm=True,
+                                     hmem_head_norm=True, hmem_out_gate=True)),
+            ('gd3_logdecay_b2', dict(hmem_nb=200, hmem_decay='log_gated',
+                                     hmem_delta_beta_max=2.0)),
+            ('gd3_fenwick_attn', dict(hmem_nb=139, fenwick_attn_heads=8))):
+        _m = _nm + _sfx
+        _kw = {**_DP, **_GD2_BASE, **_arch_ex}
+        ARCH[_m] = _kw
+        RECIPE[_m] = dict(optimizer='muon', muon_lr=0.02,
+                          muon_include='fusion_gate', muon_wd=0.01,
+                          aux_anneal_frac=0.5, **_kw)
+        ARMS[_m] = ('bytes', 1024, 384, 96)
+        LAYERS[_m] = 2
+    # OPERA-Lattice Cross-Layer Integration Sweep (docs/OPERA_Lattice_prereg.md):
+    _LAT_BASE = dict(block_mode='clean_split', ffn_type='swiglu', ffn_dim=320,
+                     hmem_in_norm=True, hmem_tree_cond=True)
+    for _nm, _arch_ex in (
+            ('lat_ctrl_L3',     dict(hmem_nb=159)),
+            ('lat_mem_L3',      dict(hmem_nb=157, hmem_lattice=True)),
+            ('lat_full_L3_p8',  dict(hmem_nb=157, hmem_lattice=True,
+                                     tree_lattice=True, dense_stream=True)),
+            ('lat_full_L3_p16', dict(hmem_nb=80, hmem_delta_p=16,
+                                     hmem_lattice=True, tree_lattice=True,
+                                     dense_stream=True)),
+            ('lat2_peri_L3',    dict(hmem_nb=158, peri_ln=True)),
+            ('lat2_rwkv_mhc_L3_p8', dict(hmem_nb=157, peri_ln=True,
+                                         hmem_v0_lerp=True,
+                                         dense_stream='convex')),
+            ('lat2_yoco_L3_p8', dict(hmem_nb=156, peri_ln=True,
+                                     hmem_v0_lerp=True, hmem_lattice='yoco',
+                                     dense_stream='convex')),
+            ('lat2_rwkv_mhc_L3_p16', dict(hmem_nb=82, hmem_delta_p=16,
+                                          peri_ln=True, hmem_v0_lerp=True,
+                                          dense_stream='convex')),
+            ('lat2_yoco_L3_p16', dict(hmem_nb=81, hmem_delta_p=16,
+                                      peri_ln=True, hmem_v0_lerp=True,
+                                      hmem_lattice='yoco',
+                                      dense_stream='convex'))):
+        for _tag_sfx in ('', '_pool', '_pool_9k'):
+            _m = _nm + _tag_sfx + _sfx
+            _kw = {**_DP, **_GD2_BASE, **_LAT_BASE, **_arch_ex}
+            ARCH[_m] = _kw
+            RECIPE[_m] = dict(optimizer='muon', muon_lr=0.02,
+                              muon_include='fusion_gate', muon_wd=0.01,
+                              aux_anneal_frac=0.5, aux_weight=0.0, **_kw)
+            ARMS[_m] = ('bytes', 1024, 320, 80)
+            LAYERS[_m] = 3
 
 
 def scale_arm(name):
@@ -633,12 +871,13 @@ def main():
             recipe['max_lr'] = recipe.get('max_lr', 1e-3) * args.max_lr_scale
         if args.grad_clip is not None:
             recipe['grad_clip'] = args.grad_clip
+        rot_mode = recipe.pop('rot_mode', 'free')
         res = train(
             steps=args.steps, batch=args.batch, max_len=T,
             vocab_size=meta['vocab_size'], d=d, nb=nb,
             num_layers=layers, eval_max_len=eml,
             device=args.device, pe_mode='none', fold_mode='left',
-            rot_mode='free', data=data, seed=args.seed,
+            rot_mode=rot_mode, data=data, seed=args.seed,
             out_dir=arm_dir, tie=False,
             fold_bistable=BIST.get(name, 'off'),
             bist_rank=BIST_RANK.get(name, 0),

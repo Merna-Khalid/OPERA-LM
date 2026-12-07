@@ -19,8 +19,8 @@ dependencies = [
 data = ["datasets"]
 
 [project.urls]
-Homepage = "https://github.com/MernaKhaled-safa/opera-lm"
-Repository = "https://github.com/MernaKhaled-safa/opera-lm"
+Homepage = "https://github.com/Merna-Khalid/OPERA-LM"
+Repository = "https://github.com/Merna-Khalid/OPERA-LM"
 
 [tool.setuptools.packages.find]
 include = ["opera_lm*"]

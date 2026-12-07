@@ -25,6 +25,13 @@ rung's own step count (cosine, 500 warmup steps).
   tf_tok   the same transformer baseline, pe=rope (the standard strong
            setup), on a BPE token --pool (build_fineweb_tokens.py); vocab_size
            and the BPB conversion factor are read from that pool's meta.json.
+  mamba_byte  a pure Mamba byte LM (MambaByte-style; train_tf_pool.py
+           --arch mamba, needs mamba_ssm on CUDA) on the same byte --pool.
+           Rungs are dxL with L Mamba blocks (L=3 at width d matches the
+           OPERA L=2 rung's parameters within ~5%). Needs --optimizer adamw.
+--optimizer/--max-lr/--weight-decay/--beta2 (baselines only) are passed to
+train_tf_pool.py; --optimizer adamw appends _adamw to the arm names, so
+the Muon-protocol rows already in repr_summary.json are kept.
 Each model's rows land in the same repr_summary.json under a model-specific
 arm prefix (fw_ / tfb_ / tft_), so `fit --model <m>` fits/plots that one
 family. The transformer arms are the LADDER ONLY (5M-77M) -- intentionally
@@ -43,7 +50,7 @@ sys.path.insert(0, ROOT)
 RUNS = os.environ.get('OPERA_RUNS', os.path.join(ROOT, 'runs_reprs'))
 DEFAULT_RUNGS = ['512x2', '768x2', '1024x2', '1536x2', '2048x2', '1024x4']
 T = 1024
-ARM_PREFIX = {'opera': 'fw_', 'tf_byte': 'tfb_', 'tf_tok': 'tft_'}
+ARM_PREFIX = {'opera': 'fw_', 'tf_byte': 'tfb_', 'tf_tok': 'tft_', 'mamba_byte': 'mb_'}
 
 
 def arm_name(d, L, ratio, model='opera', suffix=''):
@@ -71,6 +78,8 @@ def tf_arm_suffix(args):
     cap = getattr(args, 'attn_logit_cap', 0.0)
     if cap:
         s += f'_cap{cap:g}'
+    if getattr(args, 'optimizer', 'muon') == 'adamw':
+        s += '_adamw'
     return s
 
 
@@ -85,6 +94,11 @@ def n_params(d, L, model='opera', vocab_size=259):
             kw.update(resid_mode='add', resid_init_scale='auto')
         with torch.device('meta'):
             m = OperaSpinorFenwickTree(**kw)
+        return sum(p.numel() for p in m.parameters())
+    if model == 'mamba_byte':
+        sys.path.insert(0, os.path.join(ROOT, 'experiments'))
+        from train_tf_pool import MambaByteLM
+        m = MambaByteLM(vocab_size, d, L)
         return sum(p.numel() for p in m.parameters())
     sys.path.insert(0, os.path.join(ROOT, 'opera-chat'))
     from opera_transformer_baseline_v2 import TransformerBaseline
@@ -184,9 +198,11 @@ def run(args):
             if args.pool_test:
                 cmd += ['--pool-test', args.pool_test]
         else:
-            pe = 'nope' if model == 'tf_byte' else 'rope'
+            pe = 'rope' if model == 'tf_tok' else 'nope'
             cmd = [py, os.path.join(ROOT, 'experiments', 'train_tf_pool.py'),
                    '--arm', r['arm'], '--pe', pe,
+                   '--arch', 'mamba' if model == 'mamba_byte' else 'transformer',
+                   '--optimizer', args.optimizer,
                    '--vocab-size', str(r['vocab_size']),
                    '--units-per-byte', str(r['units_per_byte']),
                    '--d', str(r['d']), '--num-layers', str(r['L']),
@@ -201,6 +217,11 @@ def run(args):
                 cmd += ['--attn-logit-cap', str(args.attn_logit_cap)]
             if getattr(args, 'log_attn_every', 0):
                 cmd += ['--log-attn-every', str(args.log_attn_every)]
+            for flag, v in (('--max-lr', args.max_lr),
+                            ('--weight-decay', args.weight_decay),
+                            ('--beta2', args.beta2)):
+                if v is not None:
+                    cmd += [flag, str(v)]
         if args.device:
             cmd += ['--device', args.device]
         if args.muon_lr_scale is not None:
@@ -266,12 +287,13 @@ def fit(args):
     # bytes/param, e.g. an iso-FLOP check, are listed but not fitted)
     tag = f"_r{args.ratio:g}{tf_arm_suffix(args) if getattr(args, 'model', 'opera') != 'opera' else opera_arm_suffix(args)}"
     excl = set(args.exclude or [])
-    width = [p for p in pts if p['L'] == 2 and p['arm'].endswith(tag)
+    wl = args.width_layers or (3 if getattr(args, 'model', 'opera') == 'mamba_byte' else 2)
+    width = [p for p in pts if p['L'] == wl and p['arm'].endswith(tag)
              and p['arm'] not in excl]
     res = {}
     if len(width) >= 3:
         E, A, a, rmse = fit_power_law([p['C'] for p in width], [p['bpb'] for p in width])
-        print(f"\nwidth ladder (L=2, {len(width)} rungs): BPB = {E:.3f} + "
+        print(f"\nwidth ladder (L={wl}, {len(width)} rungs): BPB = {E:.3f} + "
               f"{A:.3g} * C^-{a:.4f}   (rmse {rmse:.4f})")
         if len(width) < 5:
             print("  NOTE: 3-4 points constrain a 3-parameter fit weakly; "
@@ -280,7 +302,7 @@ def fit(args):
         for p in pts:
             if p not in width:
                 pred = E + A * p['C'] ** -a
-                kind = ('depth check' if p['L'] != 2 else
+                kind = ('depth check' if p['L'] != wl else
                         'excluded (unstable), not fitted' if p['arm'] in excl
                         else 'off-ratio')
                 print(f"  {kind} {p['arm']}: {p['bpb']:.4f} vs width-fit "
@@ -312,7 +334,8 @@ def fit(args):
         ax.set_ylabel('FineWeb-Edu held-out BPB')
         title = {'opera': 'OPERA + holographic memory: compute-optimal ladder',
                  'tf_byte': 'Transformer baseline (byte, pe=nope): compute-optimal ladder',
-                 'tf_tok': 'Transformer baseline (BPE, pe=rope): compute-optimal ladder'}[model]
+                 'tf_tok': 'Transformer baseline (BPE, pe=rope): compute-optimal ladder',
+                 'mamba_byte': 'Mamba baseline (byte): compute-optimal ladder'}[model]
         ax.set_title(title)
         ax.legend()
         ax.grid(alpha=0.3, which='both')
@@ -328,7 +351,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('cmd', choices=['plan', 'run', 'fit'])
-    p.add_argument('--model', default='opera', choices=['opera', 'tf_byte', 'tf_tok'],
+    p.add_argument('--model', default='opera', choices=['opera', 'tf_byte', 'tf_tok', 'mamba_byte'],
                    help='opera (default): OperaSpinorFenwickTree via repr_study.py. '
                         'tf_byte/tf_tok: the matched transformer baseline via '
                         'train_tf_pool.py (pe=nope/rope respectively) -- see module '
@@ -386,6 +409,18 @@ def main():
                         'diverged mid-training, e.g. the tfb_ widths whose '
                         'attention collapsed -- a diverged rung is an '
                         'instability observation, not a scaling point')
+    p.add_argument('--optimizer', default='muon', choices=['muon', 'adamw'],
+                   help='baselines only (tf_byte/tf_tok/mamba_byte): passed to '
+                        'train_tf_pool.py; adamw appends _adamw to arm names')
+    p.add_argument('--max-lr', type=float, default=None,
+                   help='baselines, run only: train_tf_pool.py --max-lr (AdamW lr)')
+    p.add_argument('--weight-decay', type=float, default=None,
+                   help='baselines, run only: train_tf_pool.py --weight-decay')
+    p.add_argument('--beta2', type=float, default=None,
+                   help='baselines, run only: train_tf_pool.py --beta2')
+    p.add_argument('--width-layers', type=int, default=None,
+                   help='fit only: the layer count of the width ladder '
+                        '(default 2; 3 for mamba_byte)')
     p.add_argument('--out', default=None, help='plot path (fit)')
     args = p.parse_args()
     if args.cmd in ('plan', 'run') and not args.pool:

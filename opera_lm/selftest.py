@@ -971,6 +971,128 @@ def test_hmem_decay():
     assert 7 < hl.min() < 9 and 4000 < hl.max() < 4200
 
 
+def test_node_product():
+    # node_product: 'none' == the incumbent with the product gate forced
+    # shut; fused (Metal) path == eager path for 'none' and 'hadamard'
+    # (outputs and gradients); decoder exact; parameter set unchanged.
+    base = dict(vocab_size=101, d=64, nb=16, num_layers=2, pe_mode='none',
+                rot_mode='free', head_mode='stream', fold_impl='downsweep',
+                hmem_nb=16, hmem_decay='gated', resid_mode='add')
+    tok = torch.randint(1, 101, (2, 29))
+    ln = torch.tensor([29, 29])
+    torch.manual_seed(7)
+    mq = OperaSpinorFenwickTree(**base)
+    sd = mq.state_dict()
+    msg = []
+    for mode in ('none', 'hadamard'):
+        torch.manual_seed(7)
+        me = OperaSpinorFenwickTree(**base, node_product=mode)
+        me.load_state_dict(sd)
+        assert set(dict(me.named_parameters())) == set(dict(mq.named_parameters()))
+        me.eval()
+        with torch.no_grad():
+            diff = (me(tok, ln).logits[-1] - mq.eval()(tok, ln).logits[-1]).abs().max().item()
+        assert diff > 1e-3, (mode, diff)          # the ablation does change the model
+        if mode == 'none':
+            # same as the incumbent with the product gate's bias at -inf
+            torch.manual_seed(7)
+            mz = OperaSpinorFenwickTree(**base)
+            mz.load_state_dict(sd)
+            with torch.no_grad():
+                for gm in list(mz.fusion_gate) + list(getattr(mz, 'fusion_gate_fold', None) or []):
+                    gm.bias[2 * mz.nb_gate:] = -1e4
+            mz.eval()
+            with torch.no_grad():
+                ez = (me(tok, ln).logits[-1] - mz(tok, ln).logits[-1]).abs().max().item()
+            assert ez < 1e-5, ez
+            msg.append(f"none == gate shut (err {ez:.1e})")
+        t1 = torch.randint(1, 100, (1, 33))
+        with torch.no_grad():
+            full = me(t1, torch.tensor([33]), head_last_only=True).logits[-1][0]
+            dec = OperaDecoder(me)
+            inc = torch.stack([dec.append(int(t)) for t in t1[0]])
+        derr = (full - inc).abs().max().item()
+        assert derr < 1e-4, (mode, derr)
+        if torch.backends.mps.is_available():
+            outs = []
+            for metal in (False, True):
+                torch.manual_seed(7)
+                mm = OperaSpinorFenwickTree(**base, node_product=mode, use_metal=metal).to('mps')
+                mm.load_state_dict(sd)
+                with torch.no_grad():
+                    if mm.rot_free is not None:
+                        torch.manual_seed(8)
+                        mm.rot_free.add_(0.2 * torch.randn_like(mm.rot_free))
+                out = mm(tok.to('mps'), ln.to('mps')).logits[-1]
+                (out.float().pow(2).mean()).backward()
+                grads = [p.grad.detach().cpu().clone() if p.grad is not None else torch.zeros(1)
+                         for _, p in sorted(mm.named_parameters())]
+                outs.append((out.detach().cpu(), grads))
+            oerr = ((outs[0][0] - outs[1][0]).abs().max() / outs[0][0].abs().max()).item()
+            gerr = max(((a - b).abs().max() / (a.abs().max() + 1e-12)).item()
+                       for a, b in zip(outs[0][1], outs[1][1]))
+            assert oerr < 1e-4 and gerr < 1e-3, (mode, oerr, gerr)
+            msg.append(f"{mode}: metal vs eager {oerr:.1e} (grads {gerr:.1e})")
+        msg.append(f"{mode}: decoder err {derr:.1e}")
+    print("  node_product: " + "; ".join(msg))
+
+
+def test_ctx_trace():
+    # ctx_trace: the chunked running mean equals a float64 loop; zero gains
+    # -> same model as without; with live gains: causal, decoder-exact,
+    # gains on AdamW.
+    from .muon import split_muon_params
+    from .hmem_kernel import causal_running_mean
+    torch.manual_seed(3)
+    x = torch.randn(2, 300, 5)
+    rerr = 0.0
+    for h in (1.5, 4.0, 32.0, 512.0):
+        a = 2.0 ** (-1.0 / h)
+        num = torch.zeros(2, 5, dtype=torch.float64)
+        den, ref = 0.0, []
+        for t in range(300):
+            num = a * num + x[:, t].double()
+            den = a * den + 1.0
+            ref.append(num / den)
+        ref = torch.stack(ref, 1)
+        rerr = max(rerr, (causal_running_mean(x, h).double() - ref).abs().max().item())
+    assert rerr < 2e-5, rerr
+    base = dict(vocab_size=101, d=64, nb=16, num_layers=2, pe_mode='none',
+                rot_mode='free', head_mode='stream', fold_impl='downsweep',
+                hmem_nb=16, hmem_decay='gated', resid_mode='add')
+    torch.manual_seed(5)
+    m0 = OperaSpinorFenwickTree(**base)
+    torch.manual_seed(5)
+    mc = OperaSpinorFenwickTree(**base, ctx_trace=(2, 8, 32))
+    for mm in (m0, mc):
+        mm.eval()
+    tok = torch.randint(1, 101, (2, 29))
+    ln = torch.tensor([29, 29])
+    with torch.no_grad():
+        e0 = max((p - q).abs().max().item() for p, q in
+                 zip(m0(tok, ln).logits, mc(tok, ln).logits))
+        for c in mc.ctx_trace_g:
+            c.normal_(0, 0.5)
+        a_ = mc(tok, ln).logits[-1]
+        tok2 = tok.clone()
+        tok2[:, 15:] = torch.randint(1, 101, (2, 14))
+        b_ = mc(tok2, ln).logits[-1]
+        caus = (a_[:, :15] - b_[:, :15]).abs().max().item()
+        live = (a_[:, 15:] - b_[:, 15:]).abs().max().item()
+        t1 = torch.randint(1, 100, (1, 33))
+        full = mc(t1, torch.tensor([33]), head_last_only=True).logits[-1][0]
+        dec = OperaDecoder(mc)
+        inc = torch.stack([dec.append(int(t)) for t in t1[0]])
+        derr = (full - inc).abs().max().item()
+    mu, ad = split_muon_params(mc)
+    assert not any('ctx_trace' in n for n, _ in mu)
+    assert any('ctx_trace' in n for n, _ in ad)
+    print(f"  ctx_trace: running mean vs loop {rerr:.1e}; zero gains == no trace "
+          f"(err {e0:.1e}); live gains: causality {caus:.0e} (future changes "
+          f"output {live:.2f}), decoder err {derr:.1e}")
+    assert e0 == 0.0 and caus == 0.0 and live > 1e-3 and derr < 1e-4
+
+
 def test_stream_conv():
     # stream_conv: zero-init taps -> same model as without; with live taps:
     # causal, decoder-exact, taps on AdamW; on MPS the Metal conv equals
@@ -1147,6 +1269,352 @@ def test_hmem_kernel():
           f"reference (3 decay modes) {ferr:.1e}; model metal vs eager: loss "
           f"diff {mdiff:.1e}, memory grads rel {mg:.1e}")
     assert gerr < 1e-5 and ferr < 1e-5 and mdiff < 1e-4 and mg < 1e-3
+
+
+def test_hmem_yaad():
+    # OPERA-Yaad (docs/OPERA_MIRAS_CMS_prereg.md): (a) exact d=512/L=2 param
+    # counts; (b) yaad_l2 matches incumbent bitwise at gain=0 and to float noise
+    # at live gain=0.5 when alpha=0; (c) hollow mask zeroes 4x4 diagonal blocks
+    # even after a Muon step with weight decay; (d) live grads reach all new
+    # parameters; (e) strict causality; (f) OperaDecoder exactness at non-pow2
+    # T=150; (g) grad_checkpoint='layer' parity; (h) Muon/AdamW param routing.
+    pbase = dict(vocab_size=259, d=512, nb=128, num_layers=2, pe_mode='none',
+                 rot_mode='free', head_mode='stream', resid_mode='add',
+                 resid_init_scale='auto', fold_impl='downsweep',
+                 hmem_nb=128, hmem_decay='gated')
+    assert count_params(OperaSpinorFenwickTree(**pbase)) == 4873225
+    assert count_params(OperaSpinorFenwickTree(**pbase, hmem_rule='yaad_l2', hmem_chunk=16)) == 5398539
+    assert count_params(OperaSpinorFenwickTree(**pbase, hmem_rule='yaad_huber', hmem_chunk=16)) == 5399565
+    p168 = dict(pbase, hmem_nb=168)
+    assert count_params(OperaSpinorFenwickTree(**p168)) == 5406425
+
+    base = dict(vocab_size=101, d=64, nb=16, num_layers=2, pe_mode='none',
+                rot_mode='free', head_mode='stream', resid_mode='add',
+                resid_init_scale='auto', fold_impl='downsweep',
+                hmem_nb=16, hmem_decay='gated')
+    torch.manual_seed(11)
+    m_ref = OperaSpinorFenwickTree(**base)
+    torch.manual_seed(11)
+    m_yl2 = OperaSpinorFenwickTree(**base, hmem_rule='yaad_l2', hmem_chunk=8)
+    torch.manual_seed(11)
+    m_yhub = OperaSpinorFenwickTree(**base, hmem_rule='yaad_huber', hmem_chunk=8)
+    sd_r, sd_l2 = m_ref.state_dict(), m_yl2.state_dict()
+    assert all(torch.equal(sd_r[k], sd_l2[k]) for k in sd_r)
+
+    tok = torch.randint(1, 101, (2, 37))
+    ln = torch.tensor([37, 30])
+    m_ref.eval(); m_yl2.eval()
+    with torch.no_grad():
+        e0 = (m_ref(tok, ln).logits[-1] - m_yl2(tok, ln).logits[-1]).abs().max().item()
+        for mm in (m_ref, m_yl2):
+            for g in mm.hmem_gain:
+                g.fill_(0.5)
+        e_live = (m_ref(tok, ln).logits[-1] - m_yl2(tok, ln).logits[-1]).abs().max().item()
+    assert e0 == 0.0 and e_live < 1e-5, f"yaad_l2 init mismatch: {e0}, {e_live}"
+
+    # Optimizer routing & hollow-mask check after a Muon step with weight decay
+    mu, ad = split_muon_params(m_yhub, ('fusion_gate',))
+    mu_n = {k for k, _ in mu}
+    ad_n = {k for k, _ in ad}
+    assert 'hmem_pred.0.weight' in mu_n
+    assert {'hmem_pred_norm.0.weight', 'hmem_pred_alpha.0',
+            'hmem_huber_gate.0.weight', 'hmem_huber_gate.0.bias'} <= ad_n
+
+    with torch.no_grad():
+        for mm in (m_yl2, m_yhub):
+            for g in mm.hmem_gain:
+                g.fill_(0.5)
+            for a in mm.hmem_pred_alpha:
+                a.fill_(0.25)
+
+    m_yhub.train()
+    opt = Muon([{'params': [q for _, q in mu], 'names': [n for n, _ in mu],
+                 'use_muon': True, 'lr': 0.02, 'weight_decay': 0.01},
+                {'params': [q for _, q in ad], 'use_muon': False, 'lr': 1e-3}],
+               lr=1e-3)
+    loss, _, _ = lm_loss(m_yhub(tok, ln).logits, tok, ln)
+    loss.backward()
+    for l in range(2):
+        assert m_yhub.hmem_pred[l].weight.grad.abs().max() > 0
+        assert m_yhub.hmem_pred_norm[l].weight.grad.abs().max() > 0
+        assert m_yhub.hmem_pred_alpha[l].grad.abs().max() > 0
+        assert m_yhub.hmem_huber_gate[l].weight.grad.abs().max() > 0
+    opt.step()
+    opt.zero_grad()
+    W_hol = m_yhub.hmem_pred[0].weight * m_yhub._hmem_hollow_mask
+    for s in range(m_yhub.hmem_nb):
+        assert W_hol[4 * s:4 * (s + 1), 4 * s:4 * (s + 1)].abs().max().item() == 0.0
+
+    # Causality & OperaDecoder exactness at non-power-of-2 T=150
+    max_derr = 0.0
+    for mm in (m_yl2, m_yhub):
+        mm.eval()
+        t1 = torch.randint(1, 100, (1, 150))
+        t2 = t1.clone()
+        t2[0, 35] = (t2[0, 35] + 7) % 99 + 1
+        L1 = torch.tensor([150])
+        with torch.no_grad():
+            full = mm(t1, L1, head_last_only=True).logits[-1][0]
+            pert = mm(t2, L1, head_last_only=True).logits[-1][0]
+            dec = OperaDecoder(mm)
+            inc = torch.stack([dec.append(int(t)) for t in t1[0]])
+        before = (full[:35] - pert[:35]).abs().max().item()
+        after = (full[35:] - pert[35:]).abs().max().item()
+        derr = (full - inc).abs().max().item()
+        assert before == 0.0 and after > 1e-5, f"causality failed: {before}, {after}"
+        assert derr < 1e-4, f"OperaDecoder mismatch: {derr}"
+        max_derr = max(max_derr, derr)
+
+    # grad_checkpoint='layer' parity on yaad_huber
+    torch.manual_seed(12)
+    m_ckpt = OperaSpinorFenwickTree(**base, hmem_rule='yaad_huber', hmem_chunk=8,
+                                    grad_checkpoint='layer')
+    m_ckpt.load_state_dict(m_yhub.state_dict())
+    m_yhub.train(); m_ckpt.train()
+    l_std, _, _ = lm_loss(m_yhub(tok, ln).logits, tok, ln)
+    l_std.backward()
+    l_ck, _, _ = lm_loss(m_ckpt(tok, ln).logits, tok, ln)
+    l_ck.backward()
+    ck_err = abs(l_std.item() - l_ck.item())
+    ck_gerr = (m_yhub.hmem_pred[0].weight.grad - m_ckpt.hmem_pred[0].weight.grad).abs().max().item()
+    assert ck_err < 1e-6 and ck_gerr < 1e-5
+    print(f"  hmem_yaad: init {e0:.0e}/{e_live:.1e}; hollow+Muon OK; causality 0; "
+          f"decoder T=150 err {max_derr:.1e}; grad_ckpt err {ck_gerr:.1e}")
+
+
+def test_hmem_cms():
+    # OPERA-CMS (docs/OPERA_MIRAS_CMS_prereg.md §3): (a) exact d=512/L=2 param
+    # count (4,875,277); (b) short-sequence safety (T=32 < 64); (c) strict causality
+    # across Bank-1/2 boundaries t=6,7,14,15,62,63; (d) OperaDecoder exactness at
+    # non-pow2 T=150; (e) live grads to all banks; (f) grad_checkpoint='layer'
+    # parity; (g) MPS metal Bank-0 vs eager equivalence.
+    pbase = dict(vocab_size=259, d=512, nb=128, num_layers=2, pe_mode='none',
+                 rot_mode='free', head_mode='stream', resid_mode='add',
+                 resid_init_scale='auto', fold_impl='downsweep',
+                 hmem_nb=128, hmem_decay='gated',
+                 hmem_cms=((0, 64), (3, 32), (6, 32)))
+    assert count_params(OperaSpinorFenwickTree(**pbase)) == 4875277
+
+    base = dict(vocab_size=101, d=64, nb=16, num_layers=2, pe_mode='none',
+                rot_mode='free', head_mode='stream', resid_mode='add',
+                resid_init_scale='auto', fold_impl='downsweep',
+                hmem_nb=16, hmem_decay='gated',
+                hmem_cms=((0, 8), (3, 4), (6, 4)))
+    torch.manual_seed(21)
+    m = OperaSpinorFenwickTree(**base)
+    with torch.no_grad():
+        for g in m.hmem_gain:
+            g.fill_(0.5)
+
+    # Short sequence T=32 < 64 (Bank 2 absent): forward & backward succeed cleanly
+    m.train()
+    tok_s = torch.randint(1, 101, (2, 32))
+    ln_s = torch.tensor([32, 20])
+    ls, _, _ = lm_loss(m(tok_s, ln_s).logits, tok_s, ln_s)
+    ls.backward()
+    m.zero_grad()
+
+    # Gradients on T=150 across all banks + grad_checkpoint='layer' parity
+    tok = torch.randint(1, 101, (2, 150))
+    ln = torch.tensor([150, 129])
+    l1, _, _ = lm_loss(m(tok, ln).logits, tok, ln)
+    l1.backward()
+    for l in range(2):
+        assert m.hmem_cms_write_gate[l][0].weight.grad.abs().max() > 0
+        assert m.hmem_cms_write_gate[l][1].weight.grad.abs().max() > 0
+        assert m.hmem_norm[l][1].weight.grad.abs().max() > 0
+        assert m.hmem_norm[l][2].weight.grad.abs().max() > 0
+        # Verify Bank-2 key weights get gradient at T=150
+        assert m.hmem_k[l].weight.grad[4 * 12:4 * 16].abs().max() > 0
+
+    m_ck = OperaSpinorFenwickTree(**base, grad_checkpoint='layer')
+    m_ck.load_state_dict(m.state_dict())
+    m_ck.train()
+    l2, _, _ = lm_loss(m_ck(tok, ln).logits, tok, ln)
+    l2.backward()
+    ck_gerr = (m.hmem_cms_write_gate[0][1].weight.grad
+               - m_ck.hmem_cms_write_gate[0][1].weight.grad).abs().max().item()
+    assert abs(l1.item() - l2.item()) < 1e-6 and ck_gerr < 1e-5
+
+    # Boundary causality checks (t=6, 7, 14, 15, 62, 63) & OperaDecoder at T=150
+    m.eval()
+    t1 = torch.randint(1, 100, (1, 150))
+    L1 = torch.tensor([150])
+    with torch.no_grad():
+        full = m(t1, L1, head_last_only=True).logits[-1][0]
+        dec = OperaDecoder(m)
+        inc = torch.stack([dec.append(int(t)) for t in t1[0]])
+        for pos in (6, 7, 14, 15, 62, 63):
+            t_p = t1.clone()
+            t_p[0, pos] = (t_p[0, pos] + 3) % 99 + 1
+            pert = m(t_p, L1, head_last_only=True).logits[-1][0]
+            assert (full[:pos] - pert[:pos]).abs().max().item() == 0.0, f"leak before {pos}"
+            assert (full[pos:] - pert[pos:]).abs().max().item() > 1e-5, f"no effect at/after {pos}"
+    derr = (full - inc).abs().max().item()
+    assert derr < 1e-4, f"CMS OperaDecoder mismatch: {derr}"
+
+    # Verify _hmem_cms_zero_slow ablation works cleanly in both forward and OperaDecoder
+    m._hmem_cms_zero_slow = True
+    with torch.no_grad():
+        f_z = m(t1, L1, head_last_only=True).logits[-1][0]
+        dec_z = OperaDecoder(m)
+        i_z = torch.stack([dec_z.append(int(t)) for t in t1[0]])
+    m._hmem_cms_zero_slow = False
+    assert (f_z - i_z).abs().max().item() < 1e-4
+    assert (full[64:] - f_z[64:]).abs().max().item() > 1e-4
+
+    # MPS Metal Bank-0 vs eager equivalence (when MPS available)
+    if torch.backends.mps.is_available():
+        m_e = OperaSpinorFenwickTree(**base, use_metal=False).to('mps')
+        m_e.load_state_dict(m.state_dict())
+        m_m = OperaSpinorFenwickTree(**base, use_metal=True).to('mps')
+        m_m.load_state_dict(m.state_dict())
+        tm, lm = tok.to('mps'), ln.to('mps')
+        m_e.train(); m_m.train()
+        le, _, _ = lm_loss(m_e(tm, lm).logits, tm, lm); le.backward()
+        lm_, _, _ = lm_loss(m_m(tm, lm).logits, tm, lm); lm_.backward()
+        mdiff = abs(le.item() - lm_.item())
+        mg = (m_e.hmem_k[0].weight.grad - m_m.hmem_k[0].weight.grad).abs().max().item()
+        assert mdiff < 1e-4 and mg < 1e-3, f"MPS CMS mismatch: {mdiff}, {mg}"
+    print(f"  hmem_cms: params 4,875,277; T=32 short OK; boundary causality 0; "
+          f"decoder T=150 err {derr:.1e}; grad_ckpt err {ck_gerr:.1e}")
+
+
+def test_hmem_statekey():
+    # OPERA_StateKey_prereg.md: (a) exact d=512/L=2 param counts for sk_prefix,
+    # sk_fact512, sk_hebb160, sk_cms_128_16_16; (b) flags-off bitwise &
+    # prefix init match at gain=0; (c) zero-init factored forget gate matches
+    # decay='fixed'; (d) optimizer routing (k/v/o factored -> Muon, forget
+    # gate factored -> AdamW); (e) causality, OperaDecoder T=150 exactness,
+    # MPS Metal equivalence, grad_checkpoint='layer' parity for both arms.
+    pbase = dict(vocab_size=259, d=512, nb=128, num_layers=2, pe_mode='none',
+                 rot_mode='free', head_mode='stream', resid_mode='add',
+                 resid_init_scale='auto', fold_impl='downsweep',
+                 hmem_nb=128, hmem_decay='gated')
+    assert count_params(OperaSpinorFenwickTree(**pbase, hmem_key_src='prefix')) == 4873225
+    assert count_params(OperaSpinorFenwickTree(
+        **dict(pbase, hmem_nb=512, hmem_rank=96, hmem_fg_rank=64))) == 4781833
+    assert count_params(OperaSpinorFenwickTree(**dict(pbase, hmem_nb=160))) == 5299785
+    assert count_params(OperaSpinorFenwickTree(
+        **dict(pbase, hmem_nb=160, hmem_cms=((0, 128), (3, 16), (6, 16))))) == 5301837
+
+    base = dict(vocab_size=101, d=64, nb=16, num_layers=2, pe_mode='none',
+                rot_mode='free', head_mode='stream', resid_mode='add',
+                resid_init_scale='auto', fold_impl='downsweep',
+                hmem_nb=16, hmem_decay='gated')
+    torch.manual_seed(31)
+    m_off = OperaSpinorFenwickTree(**base)
+    torch.manual_seed(31)
+    m_pre = OperaSpinorFenwickTree(**base, hmem_key_src='prefix')
+    assert all(torch.equal(m_off.state_dict()[k], m_pre.state_dict()[k])
+               for k in m_off.state_dict())
+
+    m_fact = OperaSpinorFenwickTree(
+        **dict(base, hmem_nb=64, hmem_rank=16, hmem_fg_rank=8))
+    m_fact_fix = OperaSpinorFenwickTree(
+        **dict(base, hmem_nb=64, hmem_rank=16, hmem_decay='fixed'))
+    with torch.no_grad():
+        for k, v in m_fact.state_dict().items():
+            if k in m_fact_fix.state_dict():
+                m_fact_fix.state_dict()[k].copy_(v)
+        for mm in (m_fact, m_fact_fix):
+            for g in mm.hmem_gain:
+                g.fill_(0.5)
+    tok = torch.randint(1, 101, (2, 37))
+    ln = torch.tensor([37, 30])
+    m_fact.eval(); m_fact_fix.eval()
+    with torch.no_grad():
+        fg_e = (m_fact(tok, ln).logits[-1] - m_fact_fix(tok, ln).logits[-1]).abs().max().item()
+    assert fg_e < 1e-6, f"factored forget init mismatch: {fg_e}"
+
+    mu, ad = split_muon_params(m_fact, ('fusion_gate',))
+    mu_n = {k for k, _ in mu}
+    ad_n = {k for k, _ in ad}
+    assert {'hmem_k_down.0.weight', 'hmem_k_up.0.weight',
+            'hmem_v_down.0.weight', 'hmem_v_up.0.weight',
+            'hmem_o_down.0.weight', 'hmem_o_up.0.weight'} <= mu_n
+    assert {'hmem_forget_gate_down.0.weight', 'hmem_forget_gate_up.0.weight'} <= ad_n
+
+    with torch.no_grad():
+        for g in m_pre.hmem_gain:
+            g.fill_(0.5)
+
+    for nm, mm in (('prefix', m_pre), ('factored', m_fact)):
+        mm.train()
+        loss, _, _ = lm_loss(mm(tok, ln).logits, tok, ln)
+        loss.backward()
+        if nm == 'factored':
+            for l in range(2):
+                for attr in ('hmem_k_down', 'hmem_k_up', 'hmem_v_down', 'hmem_v_up',
+                             'hmem_o_down', 'hmem_o_up', 'hmem_forget_gate_up'):
+                    assert getattr(mm, attr)[l].weight.grad.abs().max() > 0, attr
+            # Verify hmem_forget_gate_down receives grad once fg_up moves off 0
+            opt = Muon([{'params': [q for _, q in mu], 'names': [n for n, _ in mu],
+                         'use_muon': True, 'lr': 0.02, 'weight_decay': 0.01},
+                        {'params': [q for _, q in ad], 'use_muon': False, 'lr': 1e-2}],
+                       lr=1e-2)
+            opt.step()
+            mm.zero_grad()
+            l_next, _, _ = lm_loss(mm(tok, ln).logits, tok, ln)
+            l_next.backward()
+            for l in range(2):
+                assert mm.hmem_forget_gate_down[l].weight.grad.abs().max() > 0
+        mm.zero_grad()
+
+        mm.eval()
+        t1 = torch.randint(1, 100, (1, 150))
+        t2 = t1.clone()
+        t2[0, 35] = (t2[0, 35] + 7) % 99 + 1
+        L1 = torch.tensor([150])
+        with torch.no_grad():
+            full = mm(t1, L1, head_last_only=True).logits[-1][0]
+            pert = mm(t2, L1, head_last_only=True).logits[-1][0]
+            dec = OperaDecoder(mm)
+            inc = torch.stack([dec.append(int(t)) for t in t1[0]])
+        before = (full[:35] - pert[:35]).abs().max().item()
+        after = (full[35:] - pert[35:]).abs().max().item()
+        derr = (full - inc).abs().max().item()
+        assert before == 0.0 and after > 1e-5, f"{nm} causality failed: {before}, {after}"
+        assert derr < 1e-4, f"{nm} decoder err: {derr}"
+
+    # grad_checkpoint='layer' parity on prefix & factored
+    m_pre_ck = OperaSpinorFenwickTree(**base, hmem_key_src='prefix', grad_checkpoint='layer')
+    m_pre_ck.load_state_dict(m_pre.state_dict())
+    m_fact_ck = OperaSpinorFenwickTree(
+        **dict(base, hmem_nb=64, hmem_rank=16, hmem_fg_rank=8, grad_checkpoint='layer'))
+    m_fact_ck.load_state_dict(m_fact.state_dict())
+    for mm, mck, gparam in (
+            (m_pre, m_pre_ck, lambda x: x.hmem_k[0].weight),
+            (m_fact, m_fact_ck, lambda x: x.hmem_k_down[0].weight)):
+        mm.train(); mck.train()
+        mm.zero_grad(); mck.zero_grad()
+        l1, _, _ = lm_loss(mm(tok, ln).logits, tok, ln); l1.backward()
+        l2, _, _ = lm_loss(mck(tok, ln).logits, tok, ln); l2.backward()
+        assert abs(l1.item() - l2.item()) < 1e-6
+        assert (gparam(mm).grad - gparam(mck).grad).abs().max().item() < 1e-5
+
+    # MPS Metal vs eager equivalence
+    if torch.backends.mps.is_available():
+        for kw, gparam in (
+                (dict(base, hmem_key_src='prefix'), lambda x: x.hmem_k[0].weight),
+                (dict(base, hmem_nb=64, hmem_rank=16, hmem_fg_rank=8),
+                 lambda x: x.hmem_k_down[0].weight)):
+            torch.manual_seed(33)
+            m_e = OperaSpinorFenwickTree(**kw, use_metal=False).to('mps')
+            m_m = OperaSpinorFenwickTree(**kw, use_metal=True).to('mps')
+            m_m.load_state_dict(m_e.state_dict())
+            with torch.no_grad():
+                for g in m_e.hmem_gain: g.fill_(0.5)
+                for g in m_m.hmem_gain: g.fill_(0.5)
+            tm, lm = tok.to('mps'), ln.to('mps')
+            m_e.train(); m_m.train()
+            le, _, _ = lm_loss(m_e(tm, lm).logits, tm, lm); le.backward()
+            lm_, _, _ = lm_loss(m_m(tm, lm).logits, tm, lm); lm_.backward()
+            assert abs(le.item() - lm_.item()) < 1e-4
+            assert (gparam(m_e).grad - gparam(m_m).grad).abs().max().item() < 1e-3
+
+    print("  hmem_statekey: params OK; forget-gate 0-init OK; Muon/AdamW OK; "
+          "causality 0; decoder T=150 OK; MPS Metal & grad_ckpt OK")
 
 
 def test_downsweep_fold():
@@ -3872,6 +4340,591 @@ def test_fold_adapt():
     assert delta > 1e-4
 
 
+def test_macro_block():
+    from opera_lm.hmem_kernel import (hmem_fused_qk, hmem_fused_qk_reference,
+                                      kernel_available)
+    from opera_lm.incremental import OperaDecoder
+    from opera_lm.muon import split_muon_params
+
+    torch.manual_seed(0)
+    # (a) hmem_fused_qk kernel parity on MPS if available
+    if torch.backends.mps.is_available() and kernel_available():
+        B, T, n = 2, 33, 12
+        C = 9 * n + 1
+        for dt, tol in ((torch.float32, 1e-4), (torch.bfloat16, 2e-2)):
+            y = torch.randn(B, T, C, device='mps', dtype=dt, requires_grad=True)
+            q = torch.randn(B, T, 4 * n, device='mps', dtype=dt, requires_grad=True)
+            L = torch.randn(n, device='mps', dtype=torch.float32, requires_grad=True)
+            yr = y.detach().clone().requires_grad_(True)
+            qr = q.detach().clone().requires_grad_(True)
+            Lr = L.detach().clone().requires_grad_(True)
+            g = torch.randn(B, T, n, 4, device='mps', dtype=torch.float32)
+            rm = hmem_fused_qk(y, q, L, n, 'gated', knorm=True)
+            rr = hmem_fused_qk_reference(yr, qr, Lr, n, 'gated', knorm=True)
+            (rm * g).sum().backward()
+            (rr * g).sum().backward()
+            err = max(
+                (rm - rr).abs().max().item(),
+                (y.grad.float() - yr.grad.float()).abs().max().item(),
+                (q.grad.float() - qr.grad.float()).abs().max().item(),
+                (L.grad - Lr.grad).abs().max().item(),
+            )
+            assert err < tol, f"hmem_fused_qk mismatch ({dt}): {err}"
+        print("  macro_block a: hmem_fused_qk Metal parity PASS")
+
+    # (b) trim_fusion_gate exactness against node_product='none', trim=False
+    base_kw = dict(vocab_size=67, d=64, nb=16, num_layers=2, pe_mode='none',
+                   fold_mode='left', rot_mode='free', head_mode='stream',
+                   resid_mode='add', fold_impl='downsweep', resid_init_scale='auto',
+                   hmem_nb=16, hmem_decay='gated', node_product='none')
+    m_full = OperaSpinorFenwickTree(**base_kw, trim_fusion_gate=False).eval()
+    m_trim = OperaSpinorFenwickTree(**base_kw, trim_fusion_gate=True).eval()
+    with torch.no_grad():
+        m_trim.load_state_dict(
+            {k: v for k, v in m_full.state_dict().items()
+             if not k.startswith('fusion_gate.')}, strict=False)
+        for fg_f, fg_t in zip(m_full.fusion_gate, m_trim.fusion_gate):
+            fg_t.weight.copy_(fg_f.weight[:2 * 16])
+            fg_t.bias.copy_(fg_f.bias[:2 * 16])
+    tok = torch.randint(1, 67, (2, 48))
+    lens = torch.full((2,), 48)
+    with torch.no_grad():
+        err_trim = (m_full(tok, lens).logits[-1] - m_trim(tok, lens).logits[-1]).abs().max().item()
+    assert err_trim < 1e-5, f"trim_fusion_gate mismatch: {err_trim}"
+    assert count_params(m_full) - count_params(m_trim) == 2 * (2 * 64 * 16 + 16)
+    print(f"  macro_block b: trim_fusion_gate exact ({err_trim:.2e})")
+
+    # (c) OperaDecoder + MPS parity across bottleneck flags and combined stack
+    tok1 = torch.randint(1, 67, (1, 90))
+    lens1 = torch.tensor([90])
+    configs = [
+        ('split+swiglu', dict(block_mode='split', ffn_type='swiglu', ffn_dim=96, trim_fusion_gate=True)),
+        ('hinnorm+hogate', dict(hmem_in_norm=True, hmem_out_gate=True, trim_fusion_gate=True)),
+        ('hinnorm+qresid', dict(hmem_in_norm=True, hmem_q_mode='resid', trim_fusion_gate=True)),
+        ('all4', dict(block_mode='split', ffn_type='swiglu', ffn_dim=96,
+                      hmem_in_norm=True, hmem_out_gate=True,
+                      hmem_q_mode='resid', trim_fusion_gate=True)),
+    ]
+    for label, extra in configs:
+        m_cpu = OperaSpinorFenwickTree(**base_kw, **extra, use_metal=False).eval()
+        with torch.no_grad():
+            if m_cpu.hmem_gain is not None:
+                for g in m_cpu.hmem_gain:
+                    g.fill_(0.25)
+            if m_cpu.hmem_q_delta is not None:
+                for qd in m_cpu.hmem_q_delta:
+                    qd.weight.normal_(0.0, 0.05)
+            y_cpu = m_cpu(tok1, lens1).logits[-1]
+            dec = OperaDecoder(m_cpu)
+            y_dec = torch.stack([dec.append(int(tok1[0, t])) for t in range(90)], dim=0).unsqueeze(0)
+            d_err = (y_cpu - y_dec).abs().max().item()
+            assert d_err < 1e-5, f"{label} decoder err {d_err}"
+            if torch.backends.mps.is_available():
+                m_mps = OperaSpinorFenwickTree(**base_kw, **extra, use_metal=True).eval()
+                m_mps.load_state_dict(m_cpu.state_dict())
+                m_mps = m_mps.to('mps')
+                y_mps = m_mps(tok1.to('mps'), lens1.to('mps')).logits[-1].cpu()
+                m_err = (y_cpu - y_mps).abs().max().item()
+                assert m_err < 1e-4, f"{label} mps err {m_err}"
+        print(f"  macro_block c ({label}): decoder={d_err:.2e}")
+
+    # (d) Causality + Muon routing + 2-step gradient flow on combined model
+    m_all = OperaSpinorFenwickTree(
+        **base_kw, block_mode='split', ffn_type='swiglu', ffn_dim=96,
+        hmem_in_norm=True, hmem_out_gate=True, hmem_q_mode='resid',
+        trim_fusion_gate=True, use_metal=False)
+    m_all.eval()
+    with torch.no_grad():
+        a1 = m_all(tok, lens).logits[-1][0, :15].clone()
+        tok2 = tok.clone(); tok2[0, 20] = (tok2[0, 20] + 5) % 66 + 1
+        b1 = m_all(tok2, lens).logits[-1][0, :15]
+    assert (a1 - b1).abs().max().item() < 1e-5
+
+    mu, ad = split_muon_params(m_all, include=('fusion_gate',))
+    mu_n = {n for n, _ in mu}
+    ad_n = {n for n, _ in ad}
+    assert {'ffn_in.0.weight', 'ffn_out.0.weight', 'mix_out.0.weight',
+            'hmem_og.0.weight', 'hmem_q_delta.0.weight', 'fusion_gate.0.weight'} <= mu_n
+    assert {'ffn_norm.0.weight', 'hmem_og.0.bias'} <= ad_n
+    assert all('gate' not in n for n in mu_n if 'fusion_gate' not in n)
+
+    m_all.train()
+    opt = torch.optim.SGD(m_all.parameters(), lr=0.1)
+    for step in range(2):
+        opt.zero_grad()
+        loss, _, _ = lm_loss(m_all(tok, lens).logits, tok, lens)
+        loss.backward()
+        if step == 1:
+            for pname in ('ffn_in.0.weight', 'ffn_out.0.weight', 'mix_out.0.weight',
+                          'hmem_og.0.weight', 'hmem_q_delta.0.weight', 'ffn_norm.0.weight'):
+                p = dict(m_all.named_parameters())[pname]
+                assert p.grad is not None and p.grad.abs().sum().item() > 0, pname
+        opt.step()
+    print("  macro_block d: causality, Muon routing, step-1 gradients PASS")
+
+
+def test_gdelta():
+    import torch.nn.functional as F
+    from opera_lm.hmem_kernel import (gdelta_core, gdelta_qk_core,
+                                      gdelta_qk_reference, gdelta_reference,
+                                      kernel_available)
+    from opera_lm.incremental import OperaDecoder
+    from opera_lm.muon import split_muon_params
+
+    torch.manual_seed(0)
+    if torch.backends.mps.is_available() and kernel_available():
+        for P in (4, 8, 16, 32):
+            B, T, H = 2, 50, 5
+            k = F.normalize(torch.randn(B, T, H, P, device='mps'), dim=-1).requires_grad_(True)
+            q = F.normalize(torch.randn(B, T, H, P, device='mps'), dim=-1).requires_grad_(True)
+            v = torch.randn(B, T, H, P, device='mps', requires_grad=True)
+            a = torch.sigmoid(torch.randn(B, T, H, device='mps') + 2.0).requires_grad_(True)
+            bt = (2.0 * torch.sigmoid(torch.randn(B, T, H, device='mps'))).requires_grad_(True)
+            kr = k.detach().clone().requires_grad_(True)
+            vr = v.detach().clone().requires_grad_(True)
+            ar = a.detach().clone().requires_grad_(True)
+            btr = bt.detach().clone().requires_grad_(True)
+
+            rk = gdelta_core(k, v, a, bt)
+            rr = gdelta_reference(kr, vr, ar, btr)
+            fwd_err = (rk - rr).abs().max().item()
+            assert fwd_err < 1e-5, f"gdelta P={P} fwd err {fwd_err}"
+
+            g = torch.randn_like(rk)
+            (rk * g).sum().backward()
+            (rr * g).sum().backward()
+            for gname, gm, gr in (('dk', k.grad, kr.grad),
+                                  ('dv', v.grad, vr.grad),
+                                  ('da', a.grad, ar.grad),
+                                  ('db', bt.grad, btr.grad)):
+                err = (gm - gr).abs().max().item()
+                assert err < 1e-5, f"gdelta P={P} {gname} err {err}"
+
+            k2 = k.detach().clone().requires_grad_(True)
+            v2 = v.detach().clone().requires_grad_(True)
+            a2 = a.detach().clone().requires_grad_(True)
+            bt2 = bt.detach().clone().requires_grad_(True)
+            kr2 = k.detach().clone().requires_grad_(True)
+            qr2 = q.detach().clone().requires_grad_(True)
+            vr2 = v.detach().clone().requires_grad_(True)
+            ar2 = a.detach().clone().requires_grad_(True)
+            btr2 = bt.detach().clone().requires_grad_(True)
+
+            rqk = gdelta_qk_core(k2, q, v2, a2, bt2)
+            rqr = gdelta_qk_reference(kr2, qr2, vr2, ar2, btr2)
+            qk_fwd_err = (rqk - rqr).abs().max().item()
+            assert qk_fwd_err < 1e-5, f"gdelta_qk P={P} fwd err {qk_fwd_err}"
+            (rqk * g).sum().backward()
+            (rqr * g).sum().backward()
+            for gname, gm, gr in (('dk', k2.grad, kr2.grad),
+                                  ('dq', q.grad, qr2.grad),
+                                  ('dv', v2.grad, vr2.grad),
+                                  ('da', a2.grad, ar2.grad),
+                                  ('db', bt2.grad, btr2.grad)):
+                err = (gm - gr).abs().max().item()
+                assert err < 1e-5, f"gdelta_qk P={P} {gname} err {err}"
+        print("  gdelta a: Metal P in (4,8,16,32) tied + qk fwd+bwd parity PASS")
+
+    tok = torch.randint(3, 60, (2, 48))
+    lens = torch.tensor([48, 36])
+    for P, bmax, hconv, qmode in (
+        (4, 1.0, 0, 'tied'),
+        (8, 2.0, 0, 'tied'),
+        (16, 1.0, 4, 'gated_resid'),
+        (32, 1.0, 0, 'tied'),
+    ):
+        base_kw = dict(vocab_size=64, d=32, nb=8, num_layers=2, pe_mode='none',
+                       fold_mode='left', rot_mode='free', head_mode='stream',
+                       resid_mode='add', fold_impl='downsweep',
+                       hmem_nb=10, hmem_decay='gated', node_product='none',
+                       stream_conv=4, trim_fusion_gate=True,
+                       hmem_rule='gdelta', hmem_delta_p=P,
+                       hmem_delta_beta_max=bmax,
+                       hmem_conv=hconv, hmem_q_mode=qmode)
+        m_cpu = OperaSpinorFenwickTree(**base_kw, use_metal=False).eval()
+        with torch.no_grad():
+            for g in m_cpu.hmem_gain:
+                g.fill_(0.25)
+            for bg in m_cpu.hmem_beta_gate:
+                bg.weight.normal_(0.0, 0.1)
+                bg.bias.normal_(0.0, 0.2)
+            if m_cpu.hmem_conv_w is not None:
+                for cw in m_cpu.hmem_conv_w:
+                    cw.normal_(0.0, 0.05)
+            if m_cpu.hmem_q_gain is not None:
+                for qg in m_cpu.hmem_q_gain:
+                    qg.normal_(0.0, 0.2)
+            a1 = m_cpu(tok, lens).logits[-1][0, :15].clone()
+            tok2 = tok.clone()
+            tok2[0, 20] = (tok2[0, 20] + 5) % 55 + 3
+            b1 = m_cpu(tok2, lens).logits[-1][0, :15]
+            assert (a1 - b1).abs().max().item() < 1e-6
+
+            tok1 = tok[:1]
+            lens1 = torch.tensor([tok1.shape[1]])
+            y_cpu = m_cpu(tok1, lens1).logits[-1]
+            dec = OperaDecoder(m_cpu)
+            y_dec = torch.stack([dec.append(int(tok1[0, t]))
+                                 for t in range(tok1.shape[1])], dim=0).unsqueeze(0)
+            d_err = (y_cpu - y_dec).abs().max().item()
+            assert d_err < 1e-5, f"gdelta P={P} conv={hconv} q={qmode} decoder err {d_err}"
+
+            if torch.backends.mps.is_available():
+                m_mps = OperaSpinorFenwickTree(**base_kw, use_metal=True).eval()
+                m_mps.load_state_dict(m_cpu.state_dict())
+                m_mps = m_mps.to('mps')
+                y_mps = m_mps(tok1.to('mps'), lens1.to('mps')).logits[-1].cpu()
+                m_err = (y_cpu - y_mps).abs().max().item()
+                assert m_err < 1e-4, f"gdelta P={P} conv={hconv} q={qmode} mps err {m_err}"
+        print(f"  gdelta b (P={P}, conv={hconv}, q={qmode}): causality + OperaDecoder ({d_err:.2e}) PASS")
+
+    m_tr = OperaSpinorFenwickTree(
+        vocab_size=64, d=32, nb=8, num_layers=2, pe_mode='none',
+        fold_mode='left', rot_mode='free', head_mode='stream',
+        resid_mode='add', fold_impl='downsweep', hmem_nb=10,
+        hmem_decay='gated', node_product='none', stream_conv=4,
+        trim_fusion_gate=True, hmem_rule='gdelta', hmem_delta_p=16,
+        hmem_delta_beta_max=2.0, hmem_conv=4, hmem_q_mode='gated_resid',
+        use_metal=False)
+    mu, ad = split_muon_params(m_tr, include=('fusion_gate',))
+    mu_n = {n for n, _ in mu}
+    ad_n = {n for n, _ in ad}
+    assert {'hmem_k.0.weight', 'hmem_v.0.weight', 'hmem_o.0.weight',
+            'hmem_q_proj.0.weight', 'fusion_gate.0.weight'} <= mu_n
+    assert {'hmem_beta_gate.0.weight', 'hmem_beta_gate.0.bias',
+            'hmem_forget_gate.0.weight', 'hmem_decay_logit.0',
+            'hmem_conv_w.0', 'hmem_q_gain.0'} <= ad_n
+    m_tr.train()
+    opt = torch.optim.SGD(m_tr.parameters(), lr=0.1)
+    for step in range(3):
+        opt.zero_grad()
+        loss, _, _ = lm_loss(m_tr(tok, lens).logits, tok, lens)
+        loss.backward()
+        if step == 2:
+            for pname in ('hmem_k.0.weight', 'hmem_v.0.weight', 'hmem_o.0.weight',
+                          'hmem_beta_gate.0.weight', 'hmem_beta_gate.0.bias',
+                          'hmem_conv_w.0', 'hmem_q_proj.0.weight', 'hmem_q_gain.0'):
+                p = dict(m_tr.named_parameters())[pname]
+                assert p.grad is not None and p.grad.abs().sum().item() > 0, pname
+        opt.step()
+    print("  gdelta c: Muon routing & 3-step gradient flow PASS")
+
+
+def test_tree_off():
+    from opera_lm.incremental import OperaDecoder
+    from opera_lm.muon import split_muon_params
+
+    torch.manual_seed(0)
+    tok = torch.randint(3, 60, (2, 48))
+    lens = torch.tensor([48, 36])
+    on_kw = dict(vocab_size=64, d=32, nb=8, num_layers=2, pe_mode='none',
+                 fold_mode='left', rot_mode='free', head_mode='stream',
+                 resid_mode='add', fold_impl='downsweep', hmem_nb=10,
+                 hmem_decay='gated', node_product='none', stream_conv=4,
+                 hmem_rule='gdelta', hmem_delta_p=8, hmem_delta_beta_max=1.0,
+                 use_metal=False)
+    m_on = OperaSpinorFenwickTree(**on_kw, trim_fusion_gate=True)
+    m_off = OperaSpinorFenwickTree(**on_kw, tree_mode='off', trim_fusion_gate=False).eval()
+    assert m_off.fusion_gate is None and m_off.rot_free is None and m_off.comp_norm is None
+    assert sum(p.numel() for p in m_off.parameters()) < sum(p.numel() for p in m_on.parameters())
+
+    with torch.no_grad():
+        for g in m_off.hmem_gain:
+            g.fill_(0.25)
+        for bg in m_off.hmem_beta_gate:
+            bg.weight.normal_(0.0, 0.1)
+        a1 = m_off(tok, lens).logits[-1][0, :15].clone()
+        tok2 = tok.clone()
+        tok2[0, 20] = (tok2[0, 20] + 5) % 55 + 3
+        b1 = m_off(tok2, lens).logits[-1][0, :15]
+        assert (a1 - b1).abs().max().item() < 1e-6
+
+        tok1 = tok[:1]
+        lens1 = torch.tensor([tok1.shape[1]])
+        y_cpu = m_off(tok1, lens1).logits[-1]
+        dec = OperaDecoder(m_off)
+        y_dec = torch.stack([dec.append(int(tok1[0, t]))
+                             for t in range(tok1.shape[1])], dim=0).unsqueeze(0)
+        d_err = (y_cpu - y_dec).abs().max().item()
+        assert d_err < 1e-5, f"tree_off decoder err {d_err}"
+        if torch.backends.mps.is_available():
+            m_mps = OperaSpinorFenwickTree(**on_kw, tree_mode='off',
+                                           trim_fusion_gate=False).eval()
+            m_mps.load_state_dict(m_off.state_dict())
+            m_mps = m_mps.to('mps')
+            y_mps = m_mps(tok1.to('mps'), lens1.to('mps')).logits[-1].cpu()
+            m_err = (y_cpu - y_mps).abs().max().item()
+            assert m_err < 1e-4, f"tree_off mps err {m_err}"
+
+    mu, ad = split_muon_params(m_off, include=('fusion_gate',))
+    assert all('fusion_gate' not in n for n, _ in mu)
+    m_off.train()
+    opt = torch.optim.SGD(m_off.parameters(), lr=0.1)
+    for _ in range(2):
+        opt.zero_grad()
+        loss, _, _ = lm_loss(m_off(tok, lens).logits, tok, lens)
+        loss.backward()
+        opt.step()
+    assert torch.isfinite(loss)
+    print(f"  tree_off: params/causality/OperaDecoder ({d_err:.2e})/MPS/grads PASS")
+
+
+def test_opera_lattice():
+    from opera_lm.incremental import OperaDecoder
+    from opera_lm.muon import split_muon_params
+
+    torch.manual_seed(0)
+    tok = torch.randint(3, 60, (2, 48))
+    lens = torch.tensor([48, 36])
+    off_kw = dict(vocab_size=64, d=32, nb=8, num_layers=3, pe_mode='none',
+                  fold_mode='left', rot_mode='free', head_mode='stream',
+                  resid_mode='add', fold_impl='downsweep',
+                  hmem_nb=10, hmem_decay='gated', node_product='none',
+                  stream_conv=4, trim_fusion_gate=True,
+                  hmem_rule='gdelta', hmem_delta_p=8, hmem_delta_beta_max=1.0,
+                  block_mode='clean_split', ffn_type='swiglu', ffn_dim=32,
+                  hmem_in_norm=True, hmem_tree_cond=True)
+    on_kw = dict(**off_kw, hmem_lattice=True, tree_lattice=True, dense_stream=True)
+    m_off = OperaSpinorFenwickTree(**off_kw, use_metal=False).eval()
+    m_cpu = OperaSpinorFenwickTree(**on_kw, use_metal=False).eval()
+    assert OperaDecoder(m_cpu).state_numel() == OperaDecoder(m_off).state_numel()
+
+    with torch.no_grad():
+        for g in m_cpu.hmem_gain:
+            g.fill_(0.25)
+        for tg in m_cpu.hmem_tree_gate:
+            tg.normal_(0.0, 0.2)
+        for tl in m_cpu.tree_lat_gate:
+            tl.normal_(0.0, 0.2)
+        for hg in m_cpu.hmem_lat_hop_gate:
+            hg.normal_(0.0, 0.25)
+        for rg in m_cpu.hmem_lat_rk_gate:
+            rg.normal_(0.0, 0.25)
+        for vg in m_cpu.hmem_lat_v0_gate:
+            vg.normal_(0.0, 0.25)
+        for da in m_cpu.dense_alpha:
+            da.normal_(0.0, 0.25)
+        for bg in m_cpu.hmem_beta_gate:
+            bg.weight.normal_(0.0, 0.1)
+            bg.bias.normal_(0.0, 0.2)
+
+        a1 = m_cpu(tok, lens).logits[-1][0, :15].clone()
+        tok2 = tok.clone()
+        tok2[0, 20] = (tok2[0, 20] + 5) % 55 + 3
+        b1 = m_cpu(tok2, lens).logits[-1][0, :15]
+        assert (a1 - b1).abs().max().item() < 1e-6
+
+        tok1 = tok[:1]
+        lens1 = torch.tensor([tok1.shape[1]])
+        y_cpu = m_cpu(tok1, lens1).logits[-1]
+        dec = OperaDecoder(m_cpu)
+        y_dec = torch.stack([dec.append(int(tok1[0, t]))
+                             for t in range(tok1.shape[1])], dim=0).unsqueeze(0)
+        d_err = (y_cpu - y_dec).abs().max().item()
+        assert d_err < 1e-5, f"lattice decoder err {d_err}"
+
+        if torch.backends.mps.is_available():
+            m_mps = OperaSpinorFenwickTree(**on_kw, use_metal=True).eval()
+            m_mps.load_state_dict(m_cpu.state_dict())
+            m_mps = m_mps.to('mps')
+            y_mps = m_mps(tok1.to('mps'), lens1.to('mps')).logits[-1].cpu()
+            m_err = (y_cpu - y_mps).abs().max().item()
+            assert m_err < 1e-4, f"lattice mps err {m_err}"
+
+    m_tr = OperaSpinorFenwickTree(**on_kw, use_metal=False)
+    mu, ad = split_muon_params(m_tr, include=('fusion_gate',))
+    mu_n = {n for n, _ in mu}
+    ad_n = {n for n, _ in ad}
+    assert {'hmem_lat_uhop.0', 'hmem_lat_wrk.0'} <= mu_n
+    assert {'hmem_lat_hop_gate.0', 'hmem_lat_rk_gate.0',
+            'hmem_lat_v0_gate.0', 'tree_lat_gate.0',
+            'dense_alpha.0', 'dense_alpha.1'} <= ad_n
+    m_tr.train()
+    opt = torch.optim.SGD(m_tr.parameters(), lr=0.1)
+    for step in range(3):
+        opt.zero_grad()
+        loss, _, _ = lm_loss(m_tr(tok, lens).logits, tok, lens)
+        loss.backward()
+        if step == 2:
+            for pname in ('hmem_lat_uhop.0', 'hmem_lat_hop_gate.0', 'hmem_lat_wrk.0',
+                          'hmem_lat_rk_gate.0', 'hmem_lat_v0_gate.0', 'tree_lat_gate.0',
+                          'dense_alpha.0', 'dense_alpha.1'):
+                p = dict(m_tr.named_parameters())[pname]
+                assert p.grad is not None and p.grad.abs().sum().item() > 0, pname
+        opt.step()
+    print(f"  opera_lattice (L=3, 3 wires): zero-state-growth + causality + OperaDecoder ({d_err:.2e}) + MPS + grads PASS")
+
+
+def test_opera_lattice_v2():
+    from opera_lm.incremental import OperaDecoder
+    from opera_lm.muon import split_muon_params
+
+    torch.manual_seed(0)
+    tok = torch.randint(3, 60, (2, 48))
+    lens = torch.tensor([48, 36])
+    ctrl_kw = dict(vocab_size=64, d=64, nb=16, num_layers=3, pe_mode='none',
+                   fold_mode='left', rot_mode='free', head_mode='stream',
+                   resid_mode='add', fold_impl='downsweep',
+                   hmem_nb=12, hmem_decay='gated', node_product='none',
+                   stream_conv=4, trim_fusion_gate=True,
+                   hmem_rule='gdelta', hmem_delta_p=8, hmem_delta_beta_max=1.0,
+                   block_mode='clean_split', ffn_type='swiglu', ffn_dim=64,
+                   hmem_in_norm=True, hmem_tree_cond=True)
+    v2_kw = dict(**ctrl_kw, peri_ln=True, hmem_v0_lerp=True, hmem_v0_rank=8,
+                 hmem_lattice='yoco', dense_stream='convex')
+
+    m_ctrl = OperaSpinorFenwickTree(**ctrl_kw, use_metal=False).eval()
+    m_v2 = OperaSpinorFenwickTree(**v2_kw, use_metal=False).eval()
+    assert OperaDecoder(m_v2).state_numel() == OperaDecoder(m_ctrl).state_numel(), \
+        "OPERA-Lattice-v2 must add zero persistent OperaDecoder state"
+    assert m_v2.hmem_lat_wrk is None and m_v2.hmem_lat_rk_gate is None and m_v2.hmem_lat_v0_gate is None
+
+    with torch.no_grad():
+        for g in m_v2.hmem_gain:
+            assert g.shape == (64,) and torch.allclose(g, torch.ones(64))
+            g.mul_(0.5)
+        for da in m_v2.dense_alpha:
+            assert abs(torch.softmax(da, dim=0)[-1].item() - 0.9) < 1e-5
+            da.normal_(0.0, 0.4)
+        for hg in m_v2.hmem_lat_hop_gate:
+            hg.normal_(0.0, 0.25)
+        for gd, gu in zip(m_v2.hmem_v0_gate_down, m_v2.hmem_v0_gate_up):
+            assert abs(torch.sigmoid(gu.bias).mean().item() - 0.5) < 1e-6
+            gu.weight.normal_(0.0, 0.2)
+            gu.bias.normal_(0.0, 0.2)
+        for bg in m_v2.hmem_beta_gate:
+            bg.weight.normal_(0.0, 0.1)
+            bg.bias.normal_(0.0, 0.2)
+
+        a1 = m_v2(tok, lens).logits[-1][0, :15].clone()
+        tok2 = tok.clone()
+        tok2[0, 20] = (tok2[0, 20] + 5) % 55 + 3
+        b1 = m_v2(tok2, lens).logits[-1][0, :15]
+        assert (a1 - b1).abs().max().item() < 1e-5
+
+        tok1 = tok[:1]
+        lens1 = torch.tensor([tok1.shape[1]])
+        y_cpu = m_v2(tok1, lens1).logits[-1]
+        dec = OperaDecoder(m_v2)
+        y_dec = torch.stack([dec.append(int(tok1[0, t]))
+                             for t in range(tok1.shape[1])], dim=0).unsqueeze(0)
+        d_err = (y_cpu - y_dec).abs().max().item()
+        assert d_err < 5e-5, f"lattice_v2 decoder err {d_err}"
+
+        if torch.backends.mps.is_available():
+            m_mps = OperaSpinorFenwickTree(**v2_kw, use_metal=True).eval()
+            m_mps.load_state_dict(m_v2.state_dict())
+            m_mps = m_mps.to('mps')
+            y_mps = m_mps(tok1.to('mps'), lens1.to('mps')).logits[-1].cpu()
+            m_err = (y_cpu - y_mps).abs().max().item()
+            assert m_err < 1e-4, f"lattice_v2 mps err {m_err}"
+
+    m_tr = OperaSpinorFenwickTree(**v2_kw, use_metal=False)
+    mu, ad = split_muon_params(m_tr, include=('fusion_gate',))
+    mu_n = {n for n, _ in mu}
+    ad_n = {n for n, _ in ad}
+    assert {'hmem_lat_uhop.0', 'mix_out.0.weight', 'ffn_in.0.weight',
+            'ffn_out.0.weight'} <= mu_n
+    assert {'hmem_v0_gate_down.0.weight', 'hmem_v0_gate_up.0.weight',
+            'hmem_v0_gate_up.0.bias', 'peri_tree_norm.0.weight',
+            'peri_mix_norm.0.weight', 'peri_ffn_norm.0.weight',
+            'hmem_gain.0', 'dense_alpha.0', 'dense_alpha.1',
+            'hmem_lat_hop_gate.0'} <= ad_n
+    m_tr.train()
+    opt = torch.optim.SGD(m_tr.parameters(), lr=0.1)
+    for step in range(3):
+        opt.zero_grad()
+        loss, _, _ = lm_loss(m_tr(tok, lens).logits, tok, lens)
+        loss.backward()
+        if step == 2:
+            for pname in ('hmem_lat_uhop.0', 'hmem_lat_hop_gate.0',
+                          'hmem_v0_gate_down.0.weight', 'hmem_v0_gate_up.0.weight',
+                          'hmem_v0_gate_up.0.bias', 'peri_tree_norm.0.weight',
+                          'peri_mix_norm.0.weight', 'peri_ffn_norm.0.weight',
+                          'hmem_gain.0', 'dense_alpha.0', 'dense_alpha.1'):
+                p = dict(m_tr.named_parameters())[pname]
+                assert p.grad is not None and p.grad.abs().sum().item() > 0, pname
+        opt.step()
+    print(f"  opera_lattice_v2 (Peri-LN + RWKV-7 + mHC + YOCO): zero-state + OperaDecoder ({d_err:.2e}) + MPS + grads PASS")
+
+
+def test_gdelta_v3_structural():
+    from opera_lm.incremental import OperaDecoder
+    from opera_lm.muon import split_muon_params
+
+    torch.manual_seed(0)
+    tok = torch.randint(3, 60, (2, 48))
+    lens = torch.tensor([48, 36])
+    base_kw = dict(vocab_size=64, d=32, nb=8, num_layers=2, pe_mode='none',
+                   fold_mode='left', rot_mode='free', head_mode='stream',
+                   resid_mode='add', fold_impl='downsweep',
+                   hmem_nb=10, hmem_decay='log_gated', node_product='none',
+                   stream_conv=4, trim_fusion_gate=True,
+                   hmem_rule='gdelta', hmem_delta_p=8, hmem_delta_beta_max=2.0,
+                   block_mode='clean_split', ffn_type='swiglu', ffn_dim=32,
+                   hmem_in_norm=True, hmem_tree_cond=True, hmem_head_norm=True,
+                   hmem_out_gate=True, fenwick_attn_heads=4)
+    m_cpu = OperaSpinorFenwickTree(**base_kw, use_metal=False).eval()
+    with torch.no_grad():
+        for g in m_cpu.hmem_gain:
+            g.fill_(0.25)
+        for tg in m_cpu.hmem_tree_gate:
+            tg.normal_(0.0, 0.2)
+        for fg in m_cpu.fa_gain:
+            fg.fill_(0.3)
+        for bg in m_cpu.hmem_beta_gate:
+            bg.weight.normal_(0.0, 0.1)
+            bg.bias.normal_(0.0, 0.2)
+        a1 = m_cpu(tok, lens).logits[-1][0, :15].clone()
+        tok2 = tok.clone()
+        tok2[0, 20] = (tok2[0, 20] + 5) % 55 + 3
+        b1 = m_cpu(tok2, lens).logits[-1][0, :15]
+        assert (a1 - b1).abs().max().item() < 1e-6
+
+        tok1 = tok[:1]
+        lens1 = torch.tensor([tok1.shape[1]])
+        y_cpu = m_cpu(tok1, lens1).logits[-1]
+        dec = OperaDecoder(m_cpu)
+        y_dec = torch.stack([dec.append(int(tok1[0, t]))
+                             for t in range(tok1.shape[1])], dim=0).unsqueeze(0)
+        d_err = (y_cpu - y_dec).abs().max().item()
+        assert d_err < 1e-5, f"gd3 decoder err {d_err}"
+
+        if torch.backends.mps.is_available():
+            m_mps = OperaSpinorFenwickTree(**base_kw, use_metal=True).eval()
+            m_mps.load_state_dict(m_cpu.state_dict())
+            m_mps = m_mps.to('mps')
+            y_mps = m_mps(tok1.to('mps'), lens1.to('mps')).logits[-1].cpu()
+            m_err = (y_cpu - y_mps).abs().max().item()
+            assert m_err < 1e-4, f"gd3 mps err {m_err}"
+
+    m_tr = OperaSpinorFenwickTree(**base_kw, use_metal=False)
+    mu, ad = split_muon_params(m_tr, include=('fusion_gate',))
+    mu_n = {n for n, _ in mu}
+    ad_n = {n for n, _ in ad}
+    assert {'mix_out.0.weight', 'ffn_in.0.weight', 'ffn_out.0.weight',
+            'hmem_og.0.weight', 'fa_q.0.weight', 'fa_kv.0.weight',
+            'fa_out.0.weight', 'fusion_gate.0.weight'} <= mu_n
+    assert {'hmem_og.0.bias', 'hmem_tree_gate.0', 'hmem_dt_bias.0',
+            'fa_gain.0', 'hmem_decay_logit.0', 'hmem_forget_gate.0.weight'} <= ad_n
+    m_tr.train()
+    opt = torch.optim.SGD(m_tr.parameters(), lr=0.1)
+    for step in range(3):
+        opt.zero_grad()
+        loss, _, _ = lm_loss(m_tr(tok, lens).logits, tok, lens)
+        loss.backward()
+        if step == 2:
+            for pname in ('mix_out.0.weight', 'ffn_in.0.weight', 'ffn_out.0.weight',
+                          'hmem_tree_norm.0.weight', 'hmem_tree_gate.0',
+                          'hmem_dt_bias.0', 'hmem_forget_gate.0.weight',
+                          'hmem_og.0.weight', 'fa_q.0.weight', 'fa_kv.0.weight',
+                          'fa_out.0.weight', 'fa_gain.0'):
+                p = dict(m_tr.named_parameters())[pname]
+                assert p.grad is not None and p.grad.abs().sum().item() > 0, pname
+        opt.step()
+    print(f"  gd3 structural (all 5 mechanisms): causality + OperaDecoder ({d_err:.2e}) + Muon + 3-step grads PASS")
+
+
 _ARMS = [
     test_scan_fold,
     test_spine_readout,
@@ -3924,14 +4977,25 @@ _ARMS = [
     test_holographic_memory,
     test_hmem_decay,
     test_hmem_kernel,
+    test_hmem_yaad,
+    test_hmem_cms,
+    test_hmem_statekey,
     test_hmem_conv,
     test_stream_conv,
+    test_ctx_trace,
+    test_node_product,
     test_samuon,
     test_fold_bistable,
     test_fold_relax,
     test_level_grad_balance,
     test_lomuon,
     test_level_cond,
+    test_macro_block,
+    test_gdelta,
+    test_tree_off,
+    test_gdelta_v3_structural,
+    test_opera_lattice,
+    test_opera_lattice_v2,
 ]
 
 

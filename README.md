@@ -217,6 +217,15 @@ ids, lengths = ids[:, :T], lengths.clamp(max=T)
 | `node_mix_rank` | `0` | `r>0`: identity-initialized rank-r cross-slot value mixing inside the compose node (bitwise incumbent at init) |
 | `aux_weight` (in `train()`) | `0.5` | loss weight of each non-final layer's head |
 | `samuon_gamma` (in `train()`) | `1.0` | SAMuon-lite tail boost on Muon's update (arXiv 2608.25990); `1.0` is plain Muon, byte-identical; cosine warmup over `samuon_warmup_frac` (0.3) of training |
+| `node_product` | `'quat'` | compose node's third bilinear term: `'quat'` (Hamilton product), `'none'` (two gated linear child paths only; beat `'quat'` in 3-seed d512 ablation), or `'hadamard'` (elementwise control) |
+| `product_scale` | `'none'` | `'balanced'` rescales the geometric product gate by geometric-mean child norm (documented null) |
+| `hmem_key_norm` | `'slot'` | `'slot'` (per-quaternion unit norm) or `'global'` (normalize across all slots; documented null) |
+| `stream_conv` | `0` | `K>0`: causal depthwise conv (K taps, zero-init) over each layer's stream input (null at current scale) |
+| `ctx_trace` | `()` | tuple of fixed half-lives (tokens) for zero-init per-channel running-mean context traces (documented null) |
+| `frame_mode` | `'none'` | `'linear'` or `'block'`: change-of-frame unit rotor from the previous layer's update (documented null) |
+| `aux_anneal_frac` (in `train()`) | `0.0` | fraction of steps to linearly anneal non-final layers' `aux_weight` to 0 (improves L=4 parity with L=2) |
+| `matrix_opt` (in `train()`) | `'muon'` | `'muon'` or `'soap'` (Vyas et al. 2024; faster at 3k steps, ties Muon by 9k) |
+| `rot_opt` (in `train()`) | `'matrix'` | `'matrix'` (uses `matrix_opt`), `'adamw'`, or `'rotor'` for `rot_free`'s 3×3 maps (documented null) |
 
 ### The full research pipeline
 
@@ -332,14 +341,14 @@ python experiments/repr_study.py --arms w768_hmem192_gated_full --steps 12000 \
 python experiments/eval_pool.py --arms w768_hmem192_gated_full  # every test set
 ```
 
-## Results at scale — FineWeb-Edu bytes, 5M to 172M (2026-10)
+## Results at scale — FineWeb-Edu bytes, 5M to 385M (2026-10 / 2026-11)
 
-`colab/OPERA_Scale.ipynb` runs a compute-optimal ladder on FineWeb-Edu
-bytes on a single Colab A100: GPU correctness checks, data build,
-throughput benchmark, resumable training, and the fit. Every rung uses
-the same code, recipe family, and seed discipline as the small-scale
-line. Held-out bits per byte; SimpleWiki is the cross-domain pool
-(no in-family tuning):
+`colab/OPERA_Scale.ipynb` and `colab/OPERA_MAX.ipynb` run a compute-optimal
+ladder on FineWeb-Edu bytes on a single Colab A100: GPU correctness checks,
+data build, throughput benchmark, resumable training, and the fit. Every
+rung uses the same code, recipe family, and seed discipline as the
+small-scale line. Held-out bits per byte; SimpleWiki is the cross-domain
+pool (no in-family tuning):
 
 | rung | params | bytes | C (FLOPs) | FineWeb BPB | SimpleWiki BPB |
 |---|---|---|---|---|---|
@@ -349,17 +358,23 @@ line. Held-out bits per byte; SimpleWiki is the cross-domain pool
 | d1024×L4 | 37.3M | 0.75G | 1.7e17 | 1.4624 | 1.8124 |
 | d1536×L2 | 43.3M | 0.87G | 2.3e17 | 1.4299 | 1.8129 |
 | d2048×L2 | 76.6M | 1.53G | 7.1e17 | 1.3706 | 1.7421 |
-| d3072×L2 | 171.6M | 4.80G | 4.9e18 | 1.2728 | 1.6054 |
+| d3072×L2 (r28) | 171.6M | 4.80G | 4.9e18 | 1.2728 | 1.6054 |
+| d4608×L2 (flagship) | 384.8M | 7.70G | 1.78e19 | 1.2279* | — |
 
-Fit over the L=2 width ladder: **BPB = 1.084 + 118·C^−0.146** (rmse
-0.003). The reducible exponent sits in the range Chinchilla reports for
-transformers (αβ/(α+β) ≈ 0.154); each ~4× of compute buys 0.06–0.08 BPB
-with no early flattening, and the largest rung — **172M parameters,
-trained in 16 hours on one A100** — landed below the fitted curve.
+*\*1.2279 on the ladder's held-out set (1.2174 on its own 10 GB pool's held-out set); 86,497 steps, 0 non-finite skips on the fixed overflow-safe tanh kernel.*
 
-Length generalization holds up the scale: at 2× the 1024-byte training
-context, held-out BPB is 0.97–0.99× in-length at every rung, with no
-positional encoding anywhere.
+Fit over the five `r20` L=2 rungs (5M–77M): **BPB = 1.084 + 118·C^−0.146**
+(rmse 0.0025). Both out-of-fit tests — 172M at 28 bytes/param and the 385M
+flagship (`d4608×L2`, 25× the largest fitted compute) — land below the
+5-rung curve (385M: `1.2279` vs `1.2644` predicted, −2.9%); refitting across
+all six `r20` width rungs gives **BPB = 0.879 + 30.6·C^−0.1008** (rmse
+0.0051).
+
+Length generalization holds up the scale on identical 4,096-byte held-out
+documents: per-position BPB stays within 1% of its 1–1024 in-length value at
+2× context (`0.990×` at 19M, `1.008×` at 77M, `0.994×` at 172M) and rises
+1–13% at 4× (`1.007×`, `1.126×`, `1.018×`), with no positional encoding
+anywhere.
 
 **The chat model.** Fine-tuning the 172M rung for one hour on
 smol-smoltalk (as bytes) produces a correctly formatted conversational
@@ -373,15 +388,26 @@ byte-level model that has seen ~5 GB of text.
 **Honesty box.**
 1. Single seed per rung, per house convention; the small-scale seed
    band is ~3% BPB.
-2. No same-compute transformer baseline in this byte-level line *yet* —
-   that experiment is the next step (the 22M word-level line has one).
-   "Exponent in the Chinchilla range" is a measurement of this curve,
-   not a head-to-head claim.
-3. A torch.compile interaction on CUDA left the per-block 3×3 maps
-   (`rot_free`) frozen near their init during these runs; the fix is in,
-   and trained maps can only help (docs, Recall research §8e–8g).
-4. E = 1.08 BPB is this family's asymptote at ~20–28 bytes/param, not
-   the entropy of the text.
+2. **Completed baselines:** (a) the OPERA-recipe NoPE+QK-norm byte
+   transformer loses to OPERA at every comparable rung (`1.9743` vs `1.5134`
+   at d1024) and diverges past d1024 (`+25–30%` at 2× and `+69–77%` at 4×);
+   (b) a standard-recipe byte transformer (`RoPE + QK-norm + AdamW`,
+   tested at d1024, 25.7M params) trains cleanly (0 skips) to **1.4367 BPB**
+   — ahead of OPERA 19M (`1.5134`) and OPERA's matched-compute law (~`1.482`),
+   with position ratios `0.998×` at 2× and `1.059×` at 4× (vs OPERA 19M's
+   `0.990×` and `1.007×`); (c) the tokenized `BPE + RoPE` reference leads
+   OPERA by ≈0.2–0.25 BPB at matched compute. Full multi-rung AdamW byte
+   and MambaByte ladders remain to be run (`colab/OPERA_Baselines.ipynb`).
+3. **Decayed rotations on CUDA (`rot_free`):** under the pre-fix
+   `autograd.Function` Triton wrapper, `torch.compile` produced zero
+   gradients for `rot_free`, and Muon's decoupled weight decay (`0.01`)
+   decayed the 3×3 maps exponentially toward zero (`|R|_F` from `1.75` at
+   init to `0.0095` at 77M, `0.0031` at 172M, and `0.0000` at 385M),
+   silencing the compose node's vector channels on the largest rungs
+   (`docs/OPERA_Recall_Research_2026-09-24.md` §8h). The `torch.library`
+   custom-op fix now passes `device_check.py` on CUDA.
+4. E = 1.08 BPB (5-rung) / 0.88 BPB (6-rung) are this family's asymptotes
+   at ~20 bytes/param, not the entropy of the text.
 
 Reproduce: run the notebook top to bottom; the ladder cell resumes
 finished rungs automatically. ~2,200 A100-hours would carry the curve to
@@ -441,25 +467,39 @@ writing (`docs/` contains the pre-registrations):
 - A causal short convolution in front of the memory (the H3 / Mamba /
   Canon-layer idea) was **null** at this scale: −2.1% on one seed,
   +3.2% on another.
+- **The Clifford geometric product (`node_product`)** was falsified in a
+  3-seed eager MPS ablation at d512 (`runs_reprs/repr_summary.json`):
+  removing the third product path (`node_product='none'`, `1.8153` BPB)
+  beats both an elementwise Hadamard control (`1.8296`) and the Hamilton
+  product (`1.8356`) on every seed.
+- **Nov 2026 depth-study nulls:** global memory key normalization
+  (`hmem_key_norm='global'`), scale-balanced product
+  (`product_scale='balanced'`), alternative `rot_free` optimizers
+  (`rot_opt='adamw'/'rotor'`), leaf change-of-frame (`frame_mode='linear'`),
+  `stream_conv=4`, `ctx_trace`, and SOAP's 3k-step advantage washing out
+  to parity with Muon by 9k steps.
 
 ## Research record
 
+- `docs/OPERA_Paper_Draft_v2.3.md` — **current preprint draft**
+  (byte-level scaling from 5M to 385M, holographic memory, transformer
+  baselines, `rot_free` audit, and the `node_product` falsification);
+  `docs/OPERA_Paper_Draft_v2.2.md` and `docs/OPERA_Paper_Draft_v1.3.md`
+  (22M word-level / 155M chat) are earlier drafts; `docs/opera_paper_draft_v1.md`
+  … `v1_2.md` are archived early versions
 - `docs/OPERA_Mechanisms_Guide.md` — **start here**: every arm, fold,
   geometry knob, and optimization knob explained, with its research
   status (incumbent / validated / falsified / exploratory)
 - `docs/OPERA_Recall_Research_2026-09-24.md` — **the current line**:
   the recall diagnosis (MQAR), the quaternion holographic memory, its
-  gated decay, the fused kernels, the long run and the scale-up, with
-  every result and null
+  gated decay, the fused kernels, the scale-up to 385M, and the Nov 2026
+  depth/product ablations (§8h–§8i)
 - `docs/OPERA_Speed_and_Design_2026-09-24.md` — kernel and fold speed
   work (downsweep fold, fused Metal kernels, width vs depth cost)
 - `docs/OPERA_Literature_Scan_2026-09-24.md`,
   `docs/OPERA_Redundancy_Research_2026-09-24.md`,
   `docs/OPERA_Readout_survey.md` — the surveys behind the stream head,
   the memory and the null arms
-- `docs/OPERA_Paper_Draft_v1.3.md` — **current paper draft** (the 22M
-  word-level results; v1.3 expands the architecture section);
-  `docs/opera_paper_draft_v1.md` … `v1_2.md` — earlier drafts
 - `docs/OPERA_Technical_Reference.md` — the mathematical foundation
   (operads, SO(3), Schur's lemma fusion)
 - `docs/OPERA_Resonance_Framework.md` — phase-locking formulation
@@ -469,13 +509,15 @@ writing (`docs/` contains the pre-registrations):
 
 ## Roadmap
 
-- Carry the FineWeb-Edu ladder to the 1B rung and run the matched
-  same-compute transformer baseline — the head-to-head this architecture
-  owes the field (compute request: `docs/OPERA_Compute_Request.md`)
+- Run the full multi-rung AdamW byte-transformer and MambaByte ladders
+  prepared in `colab/OPERA_Baselines.ipynb` alongside active-node
+  (`rot_free` fixed, `node_product='none'` vs `'quat'`) OPERA runs
+- Carry the FineWeb-Edu ladder to the 1B rung (compute request:
+  `docs/OPERA_Compute_Request.md`)
 - Long context at scale: train 8k, evaluate 16k–64k, where O(T log T)
   and O(T²) actually diverge
-- Depth > 2 at scale (additive residual with 1/√(2L) init; untested so
-  far)
+- Depth > 2 at scale (`aux_anneal_frac=0.5` brings L=4 to parity with
+  L=2 at d512/9.5M on eager MPS; untested at scale)
 - A Triton kernel for the holographic memory (it runs as the PyTorch
   reference under `torch.compile` on CUDA today)
 - Multi-seed replication of the scale results

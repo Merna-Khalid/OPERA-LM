@@ -1,0 +1,9 @@
+{
+  "prefix": "/Users/mernahafez/Documents/OPERA-spinor/opera-lm/assets/packed_bytes_T1024_a20000",
+  "n_articles": 20000,
+  "n_seqs": 45765,
+  "total_tokens": 37548997,
+  "raw_bytes_train": 43907160,
+  "units_per_byte": 0.8551907479326835,
+  "T": 1024
+}

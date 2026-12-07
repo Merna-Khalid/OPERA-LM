@@ -309,6 +309,116 @@ kernel void hmem2_bwd(
         kc = kp; nc = np_;
     }
 }
+
+kernel void hmem2_qk_fwd(
+    device const tin*   y   [[buffer(0)]],
+    device const tin*   q   [[buffer(1)]],
+    device const float* L   [[buffer(2)]],
+    device float*       r   [[buffer(3)]],
+    device float*       Mo  [[buffer(4)]],
+    constant uint&      B   [[buffer(5)]],
+    constant uint&      T   [[buffer(6)]],
+    constant uint&      n   [[buffer(7)]],
+    constant uint&      C   [[buffer(8)]],
+    constant uint&      mode [[buffer(9)]],
+    constant uint&      knorm [[buffer(10)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid >= B * n) return;
+    uint b = tid / n, s = tid % n;
+    float Ls = (mode > 0) ? L[s] : 0.0f;
+    float afix = sigm(Ls);
+    float4 M = float4(0.0f), kp = float4(0.0f);
+    for (uint t = 0; t < T; ++t) {
+        uint bt = b * T + t;
+        uint yb = bt * C;
+        uint i4 = (bt * n + s) * 4;
+        float4 kr = ldy(y, yb + 4 * s);
+        float4 qr = ldy(q, i4);
+        float4 kt = (knorm != 0) ? kr / max(length(kr), 1e-12f) : kr;
+        float4 qt = (knorm != 0) ? qr / max(length(qr), 1e-12f) : qr;
+        float4 vt = ldy(y, yb + 4 * n + 4 * s);
+        float wt = sigm(float(y[yb + 8 * n]));
+        float at = (mode == 2) ? sigm(float(y[yb + 8 * n + 1 + s]) + Ls)
+                               : ((mode == 1) ? afix : 1.0f);
+        M = at * M + wt * qmul(kp, vt);
+        st4(Mo, i4, M);
+        st4(r, i4, qmul(qconj(qt), M));
+        kp = kt;
+    }
+}
+
+kernel void hmem2_qk_bwd(
+    device const tin*   y   [[buffer(0)]],
+    device const tin*   q   [[buffer(1)]],
+    device const float* L   [[buffer(2)]],
+    device const float* Mo  [[buffer(3)]],
+    device const float* g   [[buffer(4)]],
+    device float*       dy  [[buffer(5)]],
+    device float*       dq  [[buffer(6)]],
+    device float*       dwp [[buffer(7)]],
+    device float*       dap [[buffer(8)]],
+    constant uint&      B   [[buffer(9)]],
+    constant uint&      T   [[buffer(10)]],
+    constant uint&      n   [[buffer(11)]],
+    constant uint&      C   [[buffer(12)]],
+    constant uint&      mode [[buffer(13)]],
+    constant uint&      knorm [[buffer(14)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid >= B * n) return;
+    uint b = tid / n, s = tid % n;
+    float Ls = (mode > 0) ? L[s] : 0.0f;
+    float afix = sigm(Ls);
+    float4 Gn = float4(0.0f), vn = float4(0.0f);
+    float wn = 0.0f, an = 0.0f;
+    uint yl = (b * T + (T - 1)) * C;
+    float4 krc = ldy(y, yl + 4 * s);
+    float nc = length(krc);
+    float4 kc = (knorm != 0) ? krc / max(nc, 1e-12f) : krc;
+    for (int t = int(T) - 1; t >= 0; --t) {
+        uint bt = b * T + uint(t);
+        uint yb = bt * C;
+        uint i4 = (bt * n + s) * 4;
+        float4 kt = kc; float nt = nc;
+        float4 qr = ldy(q, i4);
+        float nq = length(qr);
+        float4 qt = (knorm != 0) ? qr / max(nq, 1e-12f) : qr;
+        float4 vt = ldy(y, yb + 4 * n + 4 * s);
+        float wt = sigm(float(y[yb + 8 * n]));
+        float at = (mode == 2) ? sigm(float(y[yb + 8 * n + 1 + s]) + Ls)
+                               : ((mode == 1) ? afix : 1.0f);
+        float4 gt = ld4(g, i4);
+        float4 Mt = ld4(Mo, i4);
+        float4 G = qmul(qt, gt) + an * Gn;
+        float4 dqt = qmul(Mt, qconj(gt));
+        float4 dkt = wn * qmul(Gn, qconj(vn));
+        float4 Mp = float4(0.0f), kp = float4(0.0f);
+        float np_ = 0.0f;
+        if (t > 0) {
+            uint j4 = ((bt - 1) * n + s) * 4;
+            Mp = ld4(Mo, j4);
+            float4 krp = ldy(y, (bt - 1) * C + 4 * s);
+            np_ = length(krp);
+            kp = (knorm != 0) ? krp / max(np_, 1e-12f) : krp;
+        }
+        float4 dkr = (knorm == 0) ? dkt
+                     : ((nt > 1e-12f) ? (dkt - kt * dot(kt, dkt)) / nt
+                                      : dkt / 1e-12f);
+        float4 dqr = (knorm == 0) ? dqt
+                     : ((nq > 1e-12f) ? (dqt - qt * dot(qt, dqt)) / nq
+                                      : dqt / 1e-12f);
+        st4(dy, yb + 4 * s, dkr);
+        st4(dq, i4, dqr);
+        st4(dy, yb + 4 * n + 4 * s, wt * qmul(qconj(kp), G));
+        dwp[bt * n + s] = dot(G, qmul(kp, vt)) * wt * (1.0f - wt);
+        float dat = dot(G, Mp) * at * (1.0f - at);
+        dap[bt * n + s] = dat;
+        if (mode == 2) dy[yb + 8 * n + 1 + s] = dat;
+        Gn = G; vn = vt; wn = wt; an = at;
+        kc = kp; nc = np_;
+    }
+}
 """
 
 _lib2 = {}
@@ -385,6 +495,76 @@ def hmem_fused(y, L, n, mode, knorm=True):
             L = y.new_zeros(n, dtype=torch.float32)
         return HmemFused.apply(y, L, n, mode, knorm)
     return hmem_fused_reference(y, L, n, mode, knorm)
+
+
+def hmem_fused_qk_reference(y, q_raw, L, n, mode, knorm=True):
+    """PyTorch reference for separate query q_raw [B, T, 4n] vs write-key
+    in y [B, T, C] (same write/decay law, unbind with conj(q_t))."""
+    from .model import quat_mul, quat_mul_conj_a, _decay_scan
+    yf = y.float()
+    qf = q_raw.float().reshape(*y.shape[:-1], n, 4)
+    k = yf[..., :4 * n].reshape(*y.shape[:-1], n, 4)
+    if knorm:
+        k = torch.nn.functional.normalize(k, dim=-1)
+        q = torch.nn.functional.normalize(qf, dim=-1)
+    else:
+        q = qf
+    v = yf[..., 4 * n:8 * n].reshape(*y.shape[:-1], n, 4)
+    w = torch.sigmoid(yf[..., 8 * n])
+    if mode == 'none':
+        a = torch.ones_like(k[..., 0])
+    elif mode == 'fixed':
+        a = torch.sigmoid(L.float()).expand(k.shape[:3])
+    else:
+        a = torch.sigmoid(yf[..., 8 * n + 1:9 * n + 1] + L.float())
+    kprev = torch.cat([torch.zeros_like(k[:, :1]), k[:, :-1]], 1)
+    bind = quat_mul(kprev, v) * w[:, :, None, None]
+    M = bind.cumsum(1) if mode == 'none' else _decay_scan(a.unsqueeze(-1), bind)
+    return quat_mul_conj_a(q, M)
+
+
+class HmemFusedQK(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, y, q_raw, L, n, mode, knorm=True):
+        B, T, C = y.shape
+        y = y.contiguous()
+        q_raw = q_raw.contiguous()
+        assert q_raw.dtype == y.dtype and q_raw.shape == (B, T, 4 * n)
+        Lf = L.float().contiguous()
+        lib = _get_lib2(y.dtype)
+        r = torch.empty(B, T, n, 4, device=y.device, dtype=torch.float32)
+        M = torch.empty_like(r)
+        md = _MODES[mode]
+        kn = int(bool(knorm))
+        lib.hmem2_qk_fwd(y, q_raw, Lf, r, M, B, T, n, C, md, kn, threads=B * n)
+        ctx.save_for_backward(y, q_raw, Lf, M)
+        ctx.n, ctx.md, ctx.L_dtype, ctx.kn = n, md, L.dtype, kn
+        return r
+
+    @staticmethod
+    def backward(ctx, g):
+        y, q_raw, Lf, M = ctx.saved_tensors
+        n, md = ctx.n, ctx.md
+        B, T, C = y.shape
+        lib = _get_lib2(y.dtype)
+        dy = torch.zeros(B, T, C, device=y.device, dtype=torch.float32)
+        dq = torch.zeros(B, T, 4 * n, device=y.device, dtype=torch.float32)
+        dwp = torch.empty(B, T, n, device=y.device, dtype=torch.float32)
+        dap = torch.empty_like(dwp)
+        lib.hmem2_qk_bwd(y, q_raw, Lf, M, g.float().contiguous(), dy, dq,
+                         dwp, dap, B, T, n, C, md, ctx.kn, threads=B * n)
+        dy[..., 8 * n] = dwp.sum(-1)
+        dL = dap.sum((0, 1)).to(ctx.L_dtype) if md > 0 else None
+        return dy.to(y.dtype), dq.to(q_raw.dtype), dL, None, None, None
+
+
+def hmem_fused_qk(y, q_raw, L, n, mode, knorm=True):
+    """Holographic memory with separate query q_raw [B, T, 4n] on MPS."""
+    if y.device.type == 'mps' and kernel_available():
+        if L is None:
+            L = y.new_zeros(n, dtype=torch.float32)
+        return HmemFusedQK.apply(y, q_raw, L, n, mode, knorm)
+    return hmem_fused_qk_reference(y, q_raw, L, n, mode, knorm)
 
 
 # ---------------------------------------------------------------------------
@@ -487,6 +667,39 @@ def causal_dwconv_reference(y, w):
     return out.transpose(1, 2).to(y.dtype)
 
 
+def causal_running_mean(x, half_life):
+    """x [B, T, C] -> exponentially weighted running mean over the past,
+        m[t] = sum_{s<=t} a^(t-s) x[s] / sum_{s<=t} a^(t-s),  a = 2^(-1/half_life)
+    (so m[0] = x[0]). Fixed weights, content-independent. Computed with a
+    cumulative sum of x[s] * a^(-s), in chunks short enough that a^(-s)
+    stays below 2^30, with the running numerator carried across chunks
+    (fp32 inside)."""
+    import math
+    a = 2.0 ** (-1.0 / float(half_life))
+    B, T, C = x.shape
+    L = max(1, int(30 * float(half_life)))
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        xf = x.float()
+        out = []
+        carry = None
+        den0 = 0.0
+        for s in range(0, T, L):
+            xc = xf[:, s:s + L]
+            n = xc.shape[1]
+            j = torch.arange(n, dtype=torch.float64)
+            p = torch.pow(torch.tensor(a, dtype=torch.float64), j)   # a^j
+            den = (1 - a * p) / (1 - a) + a * p * den0
+            pd = p.float().to(x.device).view(1, n, 1)
+            num = torch.cumsum(xc / pd, dim=1) * pd
+            if carry is not None:
+                num = num + (a * pd) * carry
+            out.append(num / den.float().to(x.device).view(1, n, 1))
+            carry = num[:, -1:]
+            den0 = float(den[-1])
+        m = out[0] if len(out) == 1 else torch.cat(out, dim=1)
+    return m.to(x.dtype)
+
+
 class CausalDWConv(torch.autograd.Function):
     @staticmethod
     def forward(ctx, y, w):
@@ -523,3 +736,515 @@ def causal_dwconv(y, w):
     if y.device.type == 'mps' and kernel_available():
         return CausalDWConv.apply(y, w)
     return causal_dwconv_reference(y, w)
+
+
+# ---------------------------------------------------------------------------
+# Small-block selective-erase Gated Delta-Rule memory (hmem_rule='gdelta'):
+# Row-parallel SIMD Metal kernel: P threads per (batch b, head h) where each
+# thread owns row `row` of state S [P, P] and gradient G [P, P], using
+# simd_shuffle_xor across PP lanes (PP in {4, 8, 16, 32} | 32).
+# Checkpointed every CKPT=16 steps to keep saved memory O((T/16)*B*H*P^2).
+# Recurrence (S_{-1} = 0, k_{-1} = 0):
+#     S_dec = a_t * S_{t-1}
+#     v_hat = S_dec @ k_{t-1}
+#     err   = v_t - v_hat
+#     S_t   = S_dec + (bt_t * err) @ k_{t-1}^T
+#     r_t   = S_t @ q_t   (where q_t == k_t in tied gdelta_core)
+# ---------------------------------------------------------------------------
+MSL_GDELTA_ROW_TMPL = r"""
+#include <metal_stdlib>
+using namespace metal;
+
+#define PP {P}
+#define CKPT 16
+
+inline float warp_sum_pp(float val) {
+    for (ushort offset = PP / 2; offset > 0; offset >>= 1) {
+        val += simd_shuffle_xor(val, offset);
+    }
+    return val;
+}
+
+kernel void gdelta_row_fwd(
+    device const float* k   [[buffer(0)]],
+    device const float* v   [[buffer(1)]],
+    device const float* a   [[buffer(2)]],
+    device const float* bt  [[buffer(3)]],
+    device float*       r   [[buffer(4)]],
+    device float*       Sck [[buffer(5)]],
+    constant uint&      B   [[buffer(6)]],
+    constant uint&      T   [[buffer(7)]],
+    constant uint&      H   [[buffer(8)]],
+    constant uint&      nck [[buffer(9)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid >= B * H * PP) return;
+    uint bh = tid / PP, row = tid % PP;
+    uint b = bh / H, h = bh % H;
+
+    float S_row[PP];
+    float kp[PP];
+    for (uint col = 0; col < PP; ++col) {
+        S_row[col] = 0.0f;
+        kp[col] = 0.0f;
+    }
+
+    for (uint t = 0; t < T; ++t) {
+        if ((t % CKPT) == 0) {
+            uint ck = t / CKPT;
+            uint base_ck = ((b * nck + ck) * H + h) * (PP * PP) + row * PP;
+            for (uint col = 0; col < PP; ++col) Sck[base_ck + col] = S_row[col];
+        }
+        uint bth = (b * T + t) * H + h;
+        uint base_p = bth * PP;
+        float at = a[bth];
+        float bet = bt[bth];
+        float vt_r = v[base_p + row];
+
+        float vh = 0.0f;
+        for (uint col = 0; col < PP; ++col) {
+            float sv = at * S_row[col];
+            S_row[col] = sv;
+            vh += sv * kp[col];
+        }
+        float be = bet * (vt_r - vh);
+        float r_r = 0.0f;
+        for (uint col = 0; col < PP; ++col) {
+            float sv = S_row[col] + be * kp[col];
+            S_row[col] = sv;
+            float kt_c = k[base_p + col];
+            r_r += sv * kt_c;
+            kp[col] = kt_c;
+        }
+        r[base_p + row] = r_r;
+    }
+}
+
+kernel void gdelta_row_bwd(
+    device const float* k   [[buffer(0)]],
+    device const float* v   [[buffer(1)]],
+    device const float* a   [[buffer(2)]],
+    device const float* bt  [[buffer(3)]],
+    device const float* Sck [[buffer(4)]],
+    device const float* g   [[buffer(5)]],
+    device float*       Sbuf[[buffer(6)]],
+    device float*       dk  [[buffer(7)]],
+    device float*       dv  [[buffer(8)]],
+    device float*       da  [[buffer(9)]],
+    device float*       dbt [[buffer(10)]],
+    constant uint&      B   [[buffer(11)]],
+    constant uint&      T   [[buffer(12)]],
+    constant uint&      H   [[buffer(13)]],
+    constant uint&      nck [[buffer(14)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid >= B * H * PP) return;
+    uint bh = tid / PP, row = tid % PP;
+    uint b = bh / H, h = bh % H;
+
+    float G_row[PP];
+    for (uint col = 0; col < PP; ++col) G_row[col] = 0.0f;
+    float dk_next_self = 0.0f;
+
+    for (int ck = int(nck) - 1; ck >= 0; --ck) {
+        uint t0 = uint(ck) * CKPT;
+        uint t1 = min(T, t0 + CKPT);
+
+        float S_row[PP];
+        uint base_ck = ((b * nck + uint(ck)) * H + h) * (PP * PP) + row * PP;
+        for (uint col = 0; col < PP; ++col) S_row[col] = Sck[base_ck + col];
+
+        float kp[PP];
+        if (t0 > 0) {
+            uint bp = ((b * T + t0 - 1) * H + h) * PP;
+            for (uint col = 0; col < PP; ++col) kp[col] = k[bp + col];
+        } else {
+            for (uint col = 0; col < PP; ++col) kp[col] = 0.0f;
+        }
+
+        for (uint t = t0; t < t1; ++t) {
+            uint slot = t - t0;
+            uint sb_row = (bh * CKPT + slot) * (PP * PP) + row * PP;
+            for (uint col = 0; col < PP; ++col) Sbuf[sb_row + col] = S_row[col];
+            uint bth = (b * T + t) * H + h;
+            uint base_p = bth * PP;
+            float at = a[bth];
+            float bet = bt[bth];
+            float vt_r = v[base_p + row];
+
+            float vh = 0.0f;
+            for (uint col = 0; col < PP; ++col) {
+                float sv = at * S_row[col];
+                S_row[col] = sv;
+                vh += sv * kp[col];
+            }
+            float be = bet * (vt_r - vh);
+            for (uint col = 0; col < PP; ++col) {
+                S_row[col] += be * kp[col];
+                kp[col] = k[base_p + col];
+            }
+        }
+
+        for (int ti = int(t1) - 1; ti >= int(t0); --ti) {
+            uint t = uint(ti);
+            uint slot = t - t0;
+            uint sb_row = (bh * CKPT + slot) * (PP * PP) + row * PP;
+            uint bth = (b * T + t) * H + h;
+            uint base_p = bth * PP;
+
+            float vt_r = v[base_p + row];
+            float gt_r = g[base_p + row];
+            float at = a[bth];
+            float bet = bt[bth];
+
+            float pt[PP];
+            if (t > 0) {
+                uint bp = ((b * T + t - 1) * H + h) * PP;
+                for (uint col = 0; col < PP; ++col) pt[col] = k[bp + col];
+            } else {
+                for (uint col = 0; col < PP; ++col) pt[col] = 0.0f;
+            }
+
+            float sp_r = 0.0f;
+            for (uint col = 0; col < PP; ++col) sp_r += Sbuf[sb_row + col] * pt[col];
+            float er = vt_r - at * sp_r;
+            float be = bet * er;
+
+            for (uint col = 0; col < PP; ++col) {
+                float kt_c = k[base_p + col];
+                G_row[col] += gt_r * kt_c;
+                float st_rc = at * Sbuf[sb_row + col] + be * pt[col];
+                float dk_col = warp_sum_pp(st_rc * gt_r);
+                if (row == col) dk[base_p + col] = dk_col + dk_next_self;
+            }
+
+            float ur = 0.0f;
+            for (uint col = 0; col < PP; ++col) ur += G_row[col] * pt[col];
+            dv[base_p + row] = bet * ur;
+            float d_bet = warp_sum_pp(ur * er);
+            if (row == 0) dbt[bth] = d_bet;
+
+            float bu = bet * ur;
+            float d_a_row = 0.0f;
+            for (uint col = 0; col < PP; ++col) {
+                float sprev = Sbuf[sb_row + col];
+                float g_rc = G_row[col];
+                float dk_c = warp_sum_pp(bet * g_rc * er - at * bu * sprev);
+                if (row == col) dk_next_self = dk_c;
+                float g_mod = g_rc - bu * pt[col];
+                d_a_row += g_mod * sprev;
+                G_row[col] = at * g_mod;
+            }
+            float d_a = warp_sum_pp(d_a_row);
+            if (row == 0) da[bth] = d_a;
+        }
+    }
+}
+
+kernel void gdelta_qk_fwd(
+    device const float* k   [[buffer(0)]],
+    device const float* q   [[buffer(1)]],
+    device const float* v   [[buffer(2)]],
+    device const float* a   [[buffer(3)]],
+    device const float* bt  [[buffer(4)]],
+    device float*       r   [[buffer(5)]],
+    device float*       Sck [[buffer(6)]],
+    constant uint&      B   [[buffer(7)]],
+    constant uint&      T   [[buffer(8)]],
+    constant uint&      H   [[buffer(9)]],
+    constant uint&      nck [[buffer(10)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid >= B * H * PP) return;
+    uint bh = tid / PP, row = tid % PP;
+    uint b = bh / H, h = bh % H;
+
+    float S_row[PP];
+    float kp[PP];
+    for (uint col = 0; col < PP; ++col) {
+        S_row[col] = 0.0f;
+        kp[col] = 0.0f;
+    }
+
+    for (uint t = 0; t < T; ++t) {
+        if ((t % CKPT) == 0) {
+            uint ck = t / CKPT;
+            uint base_ck = ((b * nck + ck) * H + h) * (PP * PP) + row * PP;
+            for (uint col = 0; col < PP; ++col) Sck[base_ck + col] = S_row[col];
+        }
+        uint bth = (b * T + t) * H + h;
+        uint base_p = bth * PP;
+        float at = a[bth];
+        float bet = bt[bth];
+        float vt_r = v[base_p + row];
+
+        float vh = 0.0f;
+        for (uint col = 0; col < PP; ++col) {
+            float sv = at * S_row[col];
+            S_row[col] = sv;
+            vh += sv * kp[col];
+        }
+        float be = bet * (vt_r - vh);
+        float r_r = 0.0f;
+        for (uint col = 0; col < PP; ++col) {
+            float sv = S_row[col] + be * kp[col];
+            S_row[col] = sv;
+            r_r += sv * q[base_p + col];
+            kp[col] = k[base_p + col];
+        }
+        r[base_p + row] = r_r;
+    }
+}
+
+kernel void gdelta_qk_bwd(
+    device const float* k   [[buffer(0)]],
+    device const float* q   [[buffer(1)]],
+    device const float* v   [[buffer(2)]],
+    device const float* a   [[buffer(3)]],
+    device const float* bt  [[buffer(4)]],
+    device const float* Sck [[buffer(5)]],
+    device const float* g   [[buffer(6)]],
+    device float*       Sbuf[[buffer(7)]],
+    device float*       dk  [[buffer(8)]],
+    device float*       dq  [[buffer(9)]],
+    device float*       dv  [[buffer(10)]],
+    device float*       da  [[buffer(11)]],
+    device float*       dbt [[buffer(12)]],
+    constant uint&      B   [[buffer(13)]],
+    constant uint&      T   [[buffer(14)]],
+    constant uint&      H   [[buffer(15)]],
+    constant uint&      nck [[buffer(16)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid >= B * H * PP) return;
+    uint bh = tid / PP, row = tid % PP;
+    uint b = bh / H, h = bh % H;
+
+    float G_row[PP];
+    for (uint col = 0; col < PP; ++col) G_row[col] = 0.0f;
+    float dk_next_self = 0.0f;
+
+    for (int ck = int(nck) - 1; ck >= 0; --ck) {
+        uint t0 = uint(ck) * CKPT;
+        uint t1 = min(T, t0 + CKPT);
+
+        float S_row[PP];
+        uint base_ck = ((b * nck + uint(ck)) * H + h) * (PP * PP) + row * PP;
+        for (uint col = 0; col < PP; ++col) S_row[col] = Sck[base_ck + col];
+
+        float kp[PP];
+        if (t0 > 0) {
+            uint bp = ((b * T + t0 - 1) * H + h) * PP;
+            for (uint col = 0; col < PP; ++col) kp[col] = k[bp + col];
+        } else {
+            for (uint col = 0; col < PP; ++col) kp[col] = 0.0f;
+        }
+
+        for (uint t = t0; t < t1; ++t) {
+            uint slot = t - t0;
+            uint sb_row = (bh * CKPT + slot) * (PP * PP) + row * PP;
+            for (uint col = 0; col < PP; ++col) Sbuf[sb_row + col] = S_row[col];
+            uint bth = (b * T + t) * H + h;
+            uint base_p = bth * PP;
+            float at = a[bth];
+            float bet = bt[bth];
+            float vt_r = v[base_p + row];
+
+            float vh = 0.0f;
+            for (uint col = 0; col < PP; ++col) {
+                float sv = at * S_row[col];
+                S_row[col] = sv;
+                vh += sv * kp[col];
+            }
+            float be = bet * (vt_r - vh);
+            for (uint col = 0; col < PP; ++col) {
+                S_row[col] += be * kp[col];
+                kp[col] = k[base_p + col];
+            }
+        }
+
+        for (int ti = int(t1) - 1; ti >= int(t0); --ti) {
+            uint t = uint(ti);
+            uint slot = t - t0;
+            uint sb_row = (bh * CKPT + slot) * (PP * PP) + row * PP;
+            uint bth = (b * T + t) * H + h;
+            uint base_p = bth * PP;
+
+            float vt_r = v[base_p + row];
+            float gt_r = g[base_p + row];
+            float at = a[bth];
+            float bet = bt[bth];
+
+            float pt[PP];
+            if (t > 0) {
+                uint bp = ((b * T + t - 1) * H + h) * PP;
+                for (uint col = 0; col < PP; ++col) pt[col] = k[bp + col];
+            } else {
+                for (uint col = 0; col < PP; ++col) pt[col] = 0.0f;
+            }
+
+            float sp_r = 0.0f;
+            for (uint col = 0; col < PP; ++col) sp_r += Sbuf[sb_row + col] * pt[col];
+            float er = vt_r - at * sp_r;
+            float be = bet * er;
+
+            dk[base_p + row] = dk_next_self;
+
+            for (uint col = 0; col < PP; ++col) {
+                float qt_c = q[base_p + col];
+                G_row[col] += gt_r * qt_c;
+                float st_rc = at * Sbuf[sb_row + col] + be * pt[col];
+                float dq_col = warp_sum_pp(st_rc * gt_r);
+                if (row == col) dq[base_p + col] = dq_col;
+            }
+
+            float ur = 0.0f;
+            for (uint col = 0; col < PP; ++col) ur += G_row[col] * pt[col];
+            dv[base_p + row] = bet * ur;
+            float d_bet = warp_sum_pp(ur * er);
+            if (row == 0) dbt[bth] = d_bet;
+
+            float bu = bet * ur;
+            float d_a_row = 0.0f;
+            for (uint col = 0; col < PP; ++col) {
+                float sprev = Sbuf[sb_row + col];
+                float g_rc = G_row[col];
+                float dk_c = warp_sum_pp(bet * g_rc * er - at * bu * sprev);
+                if (row == col) dk_next_self = dk_c;
+                float g_mod = g_rc - bu * pt[col];
+                d_a_row += g_mod * sprev;
+                G_row[col] = at * g_mod;
+            }
+            float d_a = warp_sum_pp(d_a_row);
+            if (row == 0) da[bth] = d_a;
+        }
+    }
+}
+"""
+
+_lib_gd = {}
+GDELTA_SUPPORTED_P = (4, 8, 16, 32)
+
+
+def _get_lib_gd(P):
+    assert P in GDELTA_SUPPORTED_P, f"gdelta Metal kernel supports P in {GDELTA_SUPPORTED_P}, got {P}"
+    if P not in _lib_gd:
+        _lib_gd[P] = torch.mps.compile_shader(
+            MSL_GDELTA_ROW_TMPL.replace('{P}', str(P)))
+    return _lib_gd[P]
+
+
+def gdelta_reference(k, v, a, bt):
+    """PyTorch fp32 reference for small-block selective-erase gated delta rule.
+    k, v: [B, T, H, P]; a, bt: [B, T, H]. Returns r: [B, T, H, P]."""
+    k, v, a, bt = (x.float() for x in (k, v, a, bt))
+    B, T, H, P = k.shape
+    S = k.new_zeros(B, H, P, P)
+    kp = k.new_zeros(B, H, P)
+    rs = []
+    for t in range(T):
+        kt, vt, at, bet = k[:, t], v[:, t], a[:, t], bt[:, t]
+        Sd = at[..., None, None] * S
+        vh = torch.einsum('bhij,bhj->bhi', Sd, kp)
+        S = Sd + (bet[..., None] * (vt - vh)).unsqueeze(-1) * kp.unsqueeze(-2)
+        rs.append(torch.einsum('bhij,bhj->bhi', S, kt))
+        kp = kt
+    return torch.stack(rs, dim=1)
+
+
+def gdelta_qk_reference(k, q, v, a, bt):
+    """PyTorch fp32 reference for decoupled write-key k / read-query q gated delta rule.
+    k, q, v: [B, T, H, P]; a, bt: [B, T, H]. Returns r: [B, T, H, P]."""
+    k, q, v, a, bt = (x.float() for x in (k, q, v, a, bt))
+    B, T, H, P = k.shape
+    S = k.new_zeros(B, H, P, P)
+    kp = k.new_zeros(B, H, P)
+    rs = []
+    for t in range(T):
+        kt, qt, vt, at, bet = k[:, t], q[:, t], v[:, t], a[:, t], bt[:, t]
+        Sd = at[..., None, None] * S
+        vh = torch.einsum('bhij,bhj->bhi', Sd, kp)
+        S = Sd + (bet[..., None] * (vt - vh)).unsqueeze(-1) * kp.unsqueeze(-2)
+        rs.append(torch.einsum('bhij,bhj->bhi', S, qt))
+        kp = kt
+    return torch.stack(rs, dim=1)
+
+
+class GDeltaCore(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, k, v, a, bt):
+        B, T, H, P = k.shape
+        k, v, a, bt = (x.float().contiguous() for x in (k, v, a, bt))
+        nck = max(1, (T + 15) // 16)
+        r = torch.empty_like(k)
+        Sck = torch.empty(B, nck, H, P, P, device=k.device, dtype=torch.float32)
+        if T > 0:
+            _get_lib_gd(P).gdelta_row_fwd(
+                k, v, a, bt, r, Sck, B, T, H, nck,
+                threads=B * H * P, group_size=256)
+        ctx.save_for_backward(k, v, a, bt, Sck)
+        return r
+
+    @staticmethod
+    def backward(ctx, g):
+        k, v, a, bt, Sck = ctx.saved_tensors
+        B, T, H, P = k.shape
+        nck = Sck.shape[1]
+        Sbuf = torch.empty(
+            B * H, 16, P * P, device=k.device, dtype=torch.float32)
+        dk, dv = torch.empty_like(k), torch.empty_like(v)
+        da, dbt = torch.empty_like(a), torch.empty_like(bt)
+        if T > 0:
+            _get_lib_gd(P).gdelta_row_bwd(
+                k, v, a, bt, Sck, g.float().contiguous(), Sbuf,
+                dk, dv, da, dbt, B, T, H, nck,
+                threads=B * H * P, group_size=256)
+        return dk, dv, da, dbt
+
+
+class GDeltaQKCore(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, k, q, v, a, bt):
+        B, T, H, P = k.shape
+        k, q, v, a, bt = (x.float().contiguous() for x in (k, q, v, a, bt))
+        nck = max(1, (T + 15) // 16)
+        r = torch.empty_like(k)
+        Sck = torch.empty(B, nck, H, P, P, device=k.device, dtype=torch.float32)
+        if T > 0:
+            _get_lib_gd(P).gdelta_qk_fwd(
+                k, q, v, a, bt, r, Sck, B, T, H, nck,
+                threads=B * H * P, group_size=256)
+        ctx.save_for_backward(k, q, v, a, bt, Sck)
+        return r
+
+    @staticmethod
+    def backward(ctx, g):
+        k, q, v, a, bt, Sck = ctx.saved_tensors
+        B, T, H, P = k.shape
+        nck = Sck.shape[1]
+        Sbuf = torch.empty(
+            B * H, 16, P * P, device=k.device, dtype=torch.float32)
+        dk, dq, dv = torch.empty_like(k), torch.empty_like(q), torch.empty_like(v)
+        da, dbt = torch.empty_like(a), torch.empty_like(bt)
+        if T > 0:
+            _get_lib_gd(P).gdelta_qk_bwd(
+                k, q, v, a, bt, Sck, g.float().contiguous(), Sbuf,
+                dk, dq, dv, da, dbt, B, T, H, nck,
+                threads=B * H * P, group_size=256)
+        return dk, dq, dv, da, dbt
+
+
+def gdelta_core(k, v, a, bt):
+    """Fused Gated Delta-Rule core on MPS for P in (4, 8, 16, 32); reference elsewhere."""
+    P = k.shape[-1]
+    if k.device.type == 'mps' and kernel_available() and P in GDELTA_SUPPORTED_P:
+        return GDeltaCore.apply(k, v, a, bt)
+    return gdelta_reference(k, v, a, bt)
+
+
+def gdelta_qk_core(k, q, v, a, bt):
+    """Decoupled write-key/read-query Gated Delta-Rule core on MPS for P in (4, 8, 16, 32)."""
+    P = k.shape[-1]
+    if k.device.type == 'mps' and kernel_available() and P in GDELTA_SUPPORTED_P:
+        return GDeltaQKCore.apply(k, q, v, a, bt)
+    return gdelta_qk_reference(k, q, v, a, bt)

@@ -284,8 +284,8 @@ def energy_diagnostic(model, test_data, batch_size, device):
     'free' rotations are destabilizing the node even though the post-norm
     output looks fine -- exactly the failure mode this exists to catch
     before it shows up as a harder-to-diagnose loss regression."""
-    if getattr(model, 'fold_mode', None) == 'scan':
-        return None  # scan builds no tree -- nothing to measure
+    if getattr(model, 'fold_mode', None) == 'scan' or getattr(model, 'tree_mode', 'on') == 'off':
+        return None  # scan / tree_mode='off' builds no tree -- nothing to measure
     model.eval()
     batch = test_data[:max(1, batch_size)]
     bl = max(len(s) for s in batch)
@@ -324,9 +324,9 @@ def tree_to_str(levels, locks, words, level_idx, node_idx):
 @torch.no_grad()
 def inspect_tree(model, sentences, idx2word, device, n=5):
     model.eval()
-    if getattr(model, 'fold_mode', None) == 'scan':
-        # Scan mode builds no tree; keep the prediction sample only.
-        print("\n=== Scan mode: no tree to inspect (prediction sample) ===", flush=True)
+    if getattr(model, 'fold_mode', None) == 'scan' or getattr(model, 'tree_mode', 'on') == 'off':
+        # Scan / tree_mode='off' builds no tree; keep the prediction sample only.
+        print("\n=== No tree to inspect (prediction sample) ===", flush=True)
         for sent in sentences[:n]:
             if len(sent) < 3:
                 continue
@@ -402,7 +402,16 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
           lowrank_gain=False, fold_dir='left',
           future_bag=None, future_weight=0.1,
           far_weight=0.0, far_n=8, far_d=100, byte_dropout=0.0,
-          mask_id=2, resid_init_scale=None, hmem_nb=0, hmem_decay='none', hmem_conv=0, stream_conv=0, frame_mode='none', hmem_key_norm='slot', product_scale='none', matrix_opt='muon', rot_opt='matrix',
+          mask_id=2, resid_init_scale=None, hmem_nb=0, hmem_decay='none', hmem_conv=0, stream_conv=0, frame_mode='none', hmem_key_norm='slot', product_scale='none', ctx_trace=(), node_product='quat', matrix_opt='muon', rot_opt='matrix',
+          hmem_rule='hebbian', hmem_chunk=16, hmem_cms=None,
+          hmem_delta_p=4, hmem_delta_beta_max=1.0,
+          hmem_key_src='current', hmem_rank=0, hmem_fg_rank=0,
+          block_mode='coupled', ffn_type='gelu', ffn_mult=2.0, ffn_dim=0,
+          hmem_in_norm=False, hmem_out_gate=False, hmem_q_mode='tied',
+          trim_fusion_gate=False, tree_mode='on',
+          hmem_tree_cond=False, hmem_head_norm=False, fenwick_attn_heads=0,
+          hmem_lattice=False, tree_lattice=False, dense_stream=False,
+          peri_ln=False, hmem_v0_lerp=False, hmem_v0_rank=32,
           samuon_gamma=1.0, samuon_warmup_frac=0.3,
           packed_data=None, ddp=False,
           muon_fresh_substr='', muon_fresh_warmup=0,
@@ -558,10 +567,38 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
     if resid_init_scale is not None: tag.append(f'rinit-{resid_init_scale}')
     if hmem_nb: tag.append(f'hmem{hmem_nb}')
     if hmem_decay != 'none': tag.append(f'hdecay-{hmem_decay}')
+    if hmem_rule == 'gdelta':
+        tag.append(f'hrule-gdelta-p{hmem_delta_p}-b{hmem_delta_beta_max:g}')
+    elif hmem_rule != 'hebbian':
+        tag.append(f'hrule-{hmem_rule}-c{hmem_chunk}')
+    if hmem_cms is not None:
+        tag.append('hcms-' + '-'.join(f'{lvl}x{ns}' for lvl, ns in hmem_cms))
+    if hmem_key_src != 'current': tag.append(f'hkeysrc-{hmem_key_src}')
+    if hmem_rank: tag.append(f'hrank{hmem_rank}')
+    if hmem_fg_rank: tag.append(f'hfgrank{hmem_fg_rank}')
     if hmem_key_norm != 'slot': tag.append(f'hkey-{hmem_key_norm}')
     if product_scale != 'none': tag.append(f'prod-{product_scale}')
+    if node_product != 'quat': tag.append(f'nprod-{node_product}')
     if hmem_conv: tag.append(f'hconv{hmem_conv}')
     if stream_conv: tag.append(f'sconv{stream_conv}')
+    if block_mode != 'coupled': tag.append(f'bmode-{block_mode}')
+    if ffn_type != 'gelu': tag.append(f'ffn-{ffn_type}')
+    if ffn_dim: tag.append(f'fdim{ffn_dim}')
+    elif ffn_mult != 2.0: tag.append(f'fmult{ffn_mult:g}')
+    if hmem_in_norm: tag.append('hinnorm')
+    if hmem_out_gate: tag.append('hogate')
+    if hmem_q_mode != 'tied': tag.append(f'hq-{hmem_q_mode}')
+    if trim_fusion_gate: tag.append('trimfg')
+    if tree_mode != 'on': tag.append('notree')
+    if hmem_tree_cond: tag.append('htcond')
+    if hmem_head_norm: tag.append('hhnorm')
+    if fenwick_attn_heads: tag.append(f'fattn{fenwick_attn_heads}')
+    if hmem_lattice: tag.append('hlat' if hmem_lattice is True else f'hlat-{hmem_lattice}')
+    if tree_lattice: tag.append('tlat')
+    if dense_stream: tag.append('dstream' if dense_stream is True else f'dstream-{dense_stream}')
+    if peri_ln: tag.append('periln')
+    if hmem_v0_lerp: tag.append(f'hv0lerp{hmem_v0_rank}')
+    if ctx_trace: tag.append('ctx' + '-'.join(f'{h:g}' for h in ctx_trace))
     if frame_mode != 'none': tag.append(f'frame-{frame_mode}')
     assert samuon_gamma == 1.0 or optimizer == 'muon', \
         "samuon_gamma reshapes Muon's update; it needs optimizer='muon'"
@@ -671,9 +708,37 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
                                    resid_init_scale=resid_init_scale,
                                    hmem_nb=hmem_nb,
                                    hmem_decay=hmem_decay,
+                                   hmem_rule=hmem_rule,
+                                   hmem_chunk=hmem_chunk,
+                                   hmem_cms=hmem_cms,
+                                   hmem_delta_p=hmem_delta_p,
+                                   hmem_delta_beta_max=hmem_delta_beta_max,
+                                   hmem_key_src=hmem_key_src,
+                                   hmem_rank=hmem_rank,
+                                   hmem_fg_rank=hmem_fg_rank,
+                                   block_mode=block_mode,
+                                   ffn_type=ffn_type,
+                                   ffn_mult=ffn_mult,
+                                   ffn_dim=ffn_dim,
+                                   hmem_in_norm=hmem_in_norm,
+                                   hmem_out_gate=hmem_out_gate,
+                                   hmem_q_mode=hmem_q_mode,
+                                   trim_fusion_gate=trim_fusion_gate,
+                                   tree_mode=tree_mode,
+                                   hmem_tree_cond=hmem_tree_cond,
+                                   hmem_head_norm=hmem_head_norm,
+                                   fenwick_attn_heads=fenwick_attn_heads,
+                                   hmem_lattice=hmem_lattice,
+                                   tree_lattice=tree_lattice,
+                                   dense_stream=dense_stream,
+                                   peri_ln=peri_ln,
+                                   hmem_v0_lerp=hmem_v0_lerp,
+                                   hmem_v0_rank=hmem_v0_rank,
                                    hmem_key_norm=hmem_key_norm, product_scale=product_scale,
                                    hmem_conv=hmem_conv, stream_conv=stream_conv,
-                                   frame_mode=frame_mode
+                                   frame_mode=frame_mode,
+                                   ctx_trace=tuple(ctx_trace or ()),
+                                   node_product=node_product
                                    ).to(torch_device)
     npar = count_params(model)
     if is_main:
@@ -988,7 +1053,11 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
     # to happen after this block so a broadcast would pick it up). Each
     # rank's GpuBatchSource stream is per-rank (seed + rank), so it is
     # saved/restored from its OWN separate rank-tagged file instead.
-    train_ckpt = os.path.join(out_dir, f'opera_v8_0_{tag.replace("+","_")}_train_ckpt.pt')
+    import hashlib
+    tag_us = tag.replace('+', '_')
+    ckpt_stem = (f'opera_v8_0_{tag_us}' if len(tag_us) <= 190
+                 else f'opera_v8_0_{tag_us[:180]}_{hashlib.sha1(tag.encode()).hexdigest()[:8]}')
+    train_ckpt = os.path.join(out_dir, f'{ckpt_stem}_train_ckpt.pt')
     rank_ckpt = (train_ckpt.replace('_train_ckpt.pt', f'_train_ckpt_rank{rank}.pt')
                  if ddp else None)
     start_step = 0
@@ -1333,7 +1402,7 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
         lambda b: energy_diagnostic(model, test_short[:b], b, device),
         _eval_batch(32, max_len), device)
 
-    ckpt_path = os.path.join(out_dir, f'opera_v8_0_{tag.replace("+", "_")}.pt')
+    ckpt_path = os.path.join(out_dir, f'{ckpt_stem}.pt')
     torch.save(model.state_dict(), ckpt_path)
     print(f"\nCheckpoint saved to {ckpt_path}", flush=True)
 
@@ -1374,7 +1443,18 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
         'far_weight': far_weight, 'far_n': far_n, 'far_d': far_d,
         'byte_dropout': byte_dropout,
         'resid_init_scale': resid_init_scale, 'hmem_nb': hmem_nb,
-        'hmem_decay': hmem_decay, 'hmem_conv': hmem_conv, 'stream_conv': stream_conv, 'frame_mode': frame_mode, 'hmem_key_norm': hmem_key_norm, 'product_scale': product_scale, 'matrix_opt': matrix_opt, 'rot_opt': rot_opt,
+        'hmem_decay': hmem_decay, 'hmem_rule': hmem_rule, 'hmem_chunk': hmem_chunk,
+        'hmem_delta_p': hmem_delta_p, 'hmem_delta_beta_max': hmem_delta_beta_max,
+        'hmem_cms': (list(map(list, hmem_cms)) if hmem_cms is not None else None),
+        'hmem_key_src': hmem_key_src, 'hmem_rank': hmem_rank, 'hmem_fg_rank': hmem_fg_rank,
+        'block_mode': block_mode, 'ffn_type': ffn_type, 'ffn_mult': ffn_mult, 'ffn_dim': ffn_dim,
+        'hmem_in_norm': hmem_in_norm, 'hmem_out_gate': hmem_out_gate, 'hmem_q_mode': hmem_q_mode,
+        'trim_fusion_gate': trim_fusion_gate, 'tree_mode': tree_mode,
+        'hmem_tree_cond': hmem_tree_cond, 'hmem_head_norm': hmem_head_norm,
+        'fenwick_attn_heads': fenwick_attn_heads,
+        'hmem_lattice': hmem_lattice, 'tree_lattice': tree_lattice,
+        'dense_stream': dense_stream,
+        'hmem_conv': hmem_conv, 'stream_conv': stream_conv, 'frame_mode': frame_mode, 'hmem_key_norm': hmem_key_norm, 'product_scale': product_scale, 'ctx_trace': list(ctx_trace or ()), 'node_product': node_product, 'matrix_opt': matrix_opt, 'rot_opt': rot_opt,
         'samuon_gamma': samuon_gamma,
         'samuon_warmup_frac': samuon_warmup_frac,
         'vocab_size': actual_vocab_size, 'max_len': max_len,

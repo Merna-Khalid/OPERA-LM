@@ -9,8 +9,8 @@ loss given p bytes of context; positions are binned and reported in bits
 per byte, with the training length marked.
 
 OPERA arms are rebuilt from repr_summary.json (experiments/arm_utils.py);
-byte-level transformer arms (train_tf_pool.py rows, model='transformer')
-are rebuilt from their summary row. Tokenized arms are refused: their
+byte-level transformer and Mamba arms (train_tf_pool.py rows,
+model='transformer' / 'mamba') are rebuilt from their summary row. Tokenized arms are refused: their
 positions are tokens, not bytes.
 
   python experiments/eval_position.py --arms b2m_hmem128_gated_long b2_long \\
@@ -69,6 +69,16 @@ def load_model(name, summ, device):
         row = {}                    # OPERA run folder without a summary row
     if row.get('model') == 'transformer':
         return load_transformer(name, row, device), 'transformer'
+    if row.get('model') == 'mamba':
+        from train_tf_pool import MambaByteLM
+        mc = row.get('mamba') or {}
+        m = MambaByteLM(row['vocab_size'], row['d'], row['layers'],
+                        d_state=mc.get('d_state', 16), expand=mc.get('expand', 2),
+                        version=mc.get('version', 'Mamba1'))
+        sd = torch.load(os.path.join(row['ckpt_dir'], 'final.pt'),
+                        map_location='cpu', weights_only=True)
+        m.load_state_dict(sd, strict=True)
+        return m.to(device).eval(), 'transformer'   # same [logits] interface
     m, _ = load_arm(name, device=device)
     return m, 'opera'
 
