@@ -1447,10 +1447,14 @@ class GDeltaQKCore(torch.autograd.Function):
 
 
 def gdelta_core(k, v, a, bt):
-    """Fused Gated Delta-Rule core on MPS for P in (4, 8, 16, 32); reference elsewhere."""
+    """Fused Gated Delta-Rule core on MPS (Metal) and CUDA (Triton) for P in (4, 8, 16, 32); reference elsewhere."""
     P = k.shape[-1]
     if k.device.type == 'mps' and kernel_available() and P in GDELTA_SUPPORTED_P:
         return GDeltaCore.apply(k, v, a, bt)
+    if k.device.type == 'cuda' and P in GDELTA_SUPPORTED_P:
+        from .triton_kernel import triton_available, gdelta_triton
+        if triton_available():
+            return gdelta_triton(k, v, a, bt)
     return gdelta_reference(k, v, a, bt)
 
 

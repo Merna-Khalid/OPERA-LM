@@ -4995,5 +4995,55 @@ class OperaSpinorFenwickTree(nn.Module):
 
 
 
+def opera_v11_arch_kwargs(d, num_layers, token_mode=False):
+    """Canonical proportional architecture kwargs for OPERA-v11 (bytes) and
+    OPERA-v10tok (BPE tokens, byte_stem_dim=0).
+
+    Invariant: at (d=320, num_layers=3, token_mode=False), OperaSpinorFenwickTree(
+    vocab_size=259, d=320, num_layers=3, **opera_v11_arch_kwargs(320, 3)) produces
+    5,681,187 parameters -- identical to v11c_bytestem_only_p32.
+    """
+    d = int(d)
+    num_layers = int(num_layers)
+    assert d % 4 == 0, f"d={d} must be divisible by 4"
+    nb = d // 4
+    v0_rank = max(32, (d // 10 // 8) * 8)
+    if token_mode:
+        byte_stem_dim = 0
+        hmem_nb = max(4, round(40 * d / 320))
+    else:
+        byte_stem_dim = max(16, int(round(112 * d / 320 / 16)) * 16)
+        hmem_nb = max(4, round(37 * d / 320))
+    return dict(
+        nb=nb,
+        pe_mode='none',
+        fold_mode='left',
+        rot_mode='free',
+        head_mode='stream',
+        fold_impl='downsweep',
+        resid_mode='add',
+        resid_init_scale='auto',
+        node_product='none',
+        trim_fusion_gate=True,
+        stream_conv=4,
+        block_mode='sheaf_seq',
+        ffn_type='swiglu',
+        ffn_dim=d,
+        hmem_rule='gdelta',
+        hmem_delta_p=32,
+        hmem_nb=hmem_nb,
+        hmem_conv=4,
+        hmem_decay='gated',
+        hmem_in_norm=True,
+        hmem_tree_cond=False,
+        peri_ln=True,
+        hmem_v0_lerp=True,
+        hmem_v0_rank=v0_rank,
+        dense_stream='convex',
+        peri_cob_norm=False,
+        byte_stem_dim=byte_stem_dim,
+    )
+
+
 def count_params(model):
     return sum(p.numel() for p in model.parameters())

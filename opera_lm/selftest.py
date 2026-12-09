@@ -5474,6 +5474,28 @@ def test_v11_ablations():
 
     print(f"  v11 ablations (peri_cob + log_gated + byte_stem): dec={d_err:.2e}, PR {pr_emb:.1f}->{pr_post:.1f} + MPS + Muon + grads PASS")
 
+    # Canonical proportional config invariant: d=320, L=3 matches v11c_bytestem_only_p32 (5,681,187)
+    from opera_lm.model import opera_v11_arch_kwargs
+    from opera_lm.triton_kernel import gdelta_triton
+    from opera_lm.hmem_kernel import gdelta_reference
+    with torch.device('meta'):
+        m_meta = OperaSpinorFenwickTree(vocab_size=259, d=320, num_layers=3,
+                                        **opera_v11_arch_kwargs(320, 3))
+    npar_v11 = sum(p.numel() for p in m_meta.parameters())
+    assert npar_v11 == 5_681_187, f"expected 5,681,187 params, got {npar_v11:,}"
+    kg = (torch.randn(2, 37, 4, 32) * 0.25).requires_grad_(True)
+    vg = (torch.randn(2, 37, 4, 32) * 0.5).requires_grad_(True)
+    ag = (torch.rand(2, 37, 4) * 0.7 + 0.1).requires_grad_(True)
+    bg = (torch.rand(2, 37, 4) * 0.8).requires_grad_(True)
+    rg = gdelta_triton(kg, vg, ag, bg)
+    (rg * 0.7).sum().backward()
+    refs = [t.detach().clone().requires_grad_(True) for t in (kg, vg, ag, bg)]
+    rr = gdelta_reference(*refs)
+    (rr * 0.7).sum().backward()
+    assert (rg.detach() - rr.detach()).abs().max().item() < 1e-5
+    assert max((a.grad - b.grad).abs().max().item() for a, b in zip((kg, vg, ag, bg), refs)) < 1e-5
+    print(f"  v11 canonical config (320x3 = {npar_v11:,}) & gdelta_triton parity PASS")
+
 
 _ARMS = [
     test_scan_fold,

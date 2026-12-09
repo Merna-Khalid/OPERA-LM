@@ -813,9 +813,24 @@ def scale_arm(name):
     if not m or name in ARMS:
         return
     d, L = int(m[1]), int(m[2])
+    toks = name.split('_')[3:]
+    if 'v11' in toks or 'v10tok' in toks:
+        from opera_lm import opera_v11_arch_kwargs
+        tok_mode = ('v10tok' in toks)
+        kw = dict(opera_v11_arch_kwargs(d, L, token_mode=tok_mode), use_metal=True)
+        for k in ('nb', 'pe_mode', 'fold_mode'):
+            kw.pop(k, None)
+        ARCH[name] = kw
+        RECIPE[name] = dict(optimizer='muon', muon_lr=0.02,
+                            muon_include='fusion_gate', muon_wd=0.01,
+                            aux_anneal_frac=0.5, aux_weight=0.0,
+                            mtp_k=4, mtp_weight=0.3, swa_frac=0.20, swa_every=25,
+                            **kw)
+        ARMS[name] = ('bpe' if tok_mode else 'bytes', 1024, d, d // 4)
+        LAYERS[name] = L
+        return
     kw = dict(head_mode='stream', fold_impl='downsweep', use_metal=True,
               hmem_nb=d // 4, hmem_decay='gated')
-    toks = name.split('_')[3:]
     if L > 2 or 'add' in toks:
         kw.update(resid_mode='add', resid_init_scale='auto')
     train_kw = {}
@@ -944,18 +959,25 @@ def main():
         scale_arm(name)
         repr_mode, T, d, nb = ARMS[name]
         layers = LAYERS.get(name, args.layers)
+        packed_abs = (os.path.join(ROOT, args.packed)
+                      if args.packed and not os.path.isabs(args.packed)
+                      else args.packed)
         if args.test_pkl:
-            assert args.packed and repr_mode == 'bytes'
+            assert args.packed and repr_mode in ('bytes', 'bpe')
             with open(args.test_pkl, 'rb') as f:
                 tp = pickle.load(f)
+            meta_path = packed_abs + '.meta.json'
+            pm = json.load(open(meta_path)) if os.path.exists(meta_path) else {}
+            vsz = int(pm.get('vocab_size', 259))
+            upb_p = float(pm.get('units_per_byte', 1.0) or 1.0)
             data = ([], [c for _, c in tp['test_short']],
-                    [c for _, c in tp['test_long']], 259)
-            meta = {'units_per_byte': 1.0, 'vocab_size': 259,
-                    'raw_bytes_train': None}
+                    [c for _, c in tp['test_long']], vsz)
+            meta = {'units_per_byte': upb_p, 'vocab_size': vsz,
+                    'raw_bytes_train': pm.get('raw_bytes_train')}
         else:
             data, meta = load_corpus(repr_mode, T, args.max_articles)
         if args.packed:
-            assert repr_mode == 'bytes'
+            assert repr_mode in ('bytes', 'bpe')
             data = ([],) + tuple(data[1:])        # train rows come from the pool
         upb = meta['units_per_byte']
         print(f"\n{'=' * 70}\n[{name}] repr={repr_mode} T={T} d={d} nb={nb} "
@@ -1000,9 +1022,7 @@ def main():
             fold_relax={**RELAX, **RELAX_M}.get(name, 'off'),
             level_grad_balance=LGB.get(name, 1.0),
             fold_grade=GRADE.get(name),
-            packed_data=(os.path.join(ROOT, args.packed)
-                         if args.packed and not os.path.isabs(args.packed)
-                         else args.packed),
+            packed_data=packed_abs,
             save_every=args.save_every, resume=args.resume,
             **recipe)
         mins = (time.time() - t0) / 60
@@ -1032,13 +1052,17 @@ def main():
         }
         write_summary_row(summary_path, name, summary[name])
         if args.pool_test:
-            from eval_pool import score_arm, test_sets
-            pe = score_arm(name, test_sets(args.pool_test, T, args.test_pkl),
-                           args.device, T)
-            summary[name]['pool_eval'] = pe
-            write_summary_row(summary_path, name, summary[name])
-            print(f"  [{name}] pool eval BPB: " +
-                  "  ".join(f"{k} {v:.4f}" for k, v in pe.items()))
+            if meta['vocab_size'] != 259:
+                print(f"  [{name}] skipping --pool-test (byte vocab 259 only; "
+                      f"arm vocab_size={meta['vocab_size']})")
+            else:
+                from eval_pool import score_arm, test_sets
+                pe = score_arm(name, test_sets(args.pool_test, T, args.test_pkl),
+                               args.device, T)
+                summary[name]['pool_eval'] = pe
+                write_summary_row(summary_path, name, summary[name])
+                print(f"  [{name}] pool eval BPB: " +
+                      "  ".join(f"{k} {v:.4f}" for k, v in pe.items()))
         print(f"  [{name}] PPL/unit {ppl:.2f}  nats/unit {nats:.4f}  "
               f"**BPB {bpb:.4f}**  params {res['params']:,}  "
               f"({mins:.0f} min)")

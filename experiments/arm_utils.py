@@ -73,7 +73,8 @@ def load_arm(name, vocab_size=259, device='cpu'):
         layers = 1 + max(ln_layers)
     arch_kw = _model_kwargs(rs.device_kernels(rs.ARCH.get(name), str(device).split(':')[0]))
     rot_mode = arch_kw.pop('rot_mode', 'free')
-    kw = dict(vocab_size=vocab_size, d=r['d'], nb=r['nb'], num_layers=layers,
+    vsz = r.get('vocab_size', vocab_size)
+    kw = dict(vocab_size=vsz, d=r['d'], nb=r['nb'], num_layers=layers,
               pe_mode='none', fold_mode='left', rot_mode=rot_mode,
               fold_grade=rs.GRADE.get(name),
               **arch_kw)

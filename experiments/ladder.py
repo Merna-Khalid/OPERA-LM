@@ -66,13 +66,20 @@ def opera_arm_suffix(args):
 
 
 def tf_arm_suffix(args):
-    """Distinguishes a qk_norm/attn_logit_cap re-run's arm names from an
+    """Distinguishes a qk_norm/attn_logit_cap/pe re-run's arm names from an
     already-written, unfixed tfb_/tft_ entry in repr_summary.json -- so a
     controlled before/after comparison (docs/OPERA_Mechanisms_Guide.md §8:
     one variable per run, same-session incumbent) keeps BOTH rows instead
     of the fixed run silently overwriting the broken one under the same
     name."""
     s = ''
+    pe = getattr(args, 'pe', 'auto')
+    model = getattr(args, 'model', 'opera')
+    if pe != 'auto':
+        if model == 'tf_byte' and pe == 'rope':
+            s += '_rope'
+        elif model == 'tf_tok' and pe == 'nope':
+            s += '_nope'
     if getattr(args, 'qk_norm', False):
         s += '_qknorm'
     cap = getattr(args, 'attn_logit_cap', 0.0)
@@ -83,15 +90,20 @@ def tf_arm_suffix(args):
     return s
 
 
-def n_params(d, L, model='opera', vocab_size=259):
+def n_params(d, L, model='opera', vocab_size=259, variant=''):
     import torch
     if model == 'opera':
-        from opera_lm import OperaSpinorFenwickTree
-        kw = dict(vocab_size=259, d=d, nb=d // 4, num_layers=L, pe_mode='none',
-                  fold_mode='left', rot_mode='free', head_mode='stream',
-                  fold_impl='downsweep', hmem_nb=d // 4, hmem_decay='gated')
-        if L > 2:
-            kw.update(resid_mode='add', resid_init_scale='auto')
+        from opera_lm import OperaSpinorFenwickTree, opera_v11_arch_kwargs
+        vtoks = (variant or '').strip('_').split('_')
+        if 'v11' in vtoks or 'v10tok' in vtoks:
+            kw = dict(vocab_size=vocab_size, d=d, num_layers=L,
+                      **opera_v11_arch_kwargs(d, L, token_mode=('v10tok' in vtoks)))
+        else:
+            kw = dict(vocab_size=vocab_size, d=d, nb=d // 4, num_layers=L, pe_mode='none',
+                      fold_mode='left', rot_mode='free', head_mode='stream',
+                      fold_impl='downsweep', hmem_nb=d // 4, hmem_decay='gated')
+            if L > 2:
+                kw.update(resid_mode='add', resid_init_scale='auto')
         with torch.device('meta'):
             m = OperaSpinorFenwickTree(**kw)
         return sum(p.numel() for p in m.parameters())
@@ -141,16 +153,17 @@ def est_ms(bench, d, L, B, params):
 
 def plan(args):
     model = getattr(args, 'model', 'opera')
+    variant = getattr(args, 'variant', '')
     msl = mean_seq_len(args.pool)
     pm = json.load(open(args.pool + '.meta.json'))
-    vocab_size = pm.get('vocab_size', 259) if model != 'opera' else 259
+    vocab_size = pm.get('vocab_size', 259)
     units_per_byte = pm.get('units_per_byte', 1.0) or 1.0
     bench = load_bench(args.bench)
     suffix = tf_arm_suffix(args) if model != 'opera' else opera_arm_suffix(args)
     rows, tot_h, tot_bytes = [], 0.0, 0
     for g in args.rungs:
         d, L = (int(x) for x in g.split('x'))
-        N = n_params(d, L, model=model, vocab_size=vocab_size)
+        N = n_params(d, L, model=model, vocab_size=vocab_size, variant=variant)
         ms, how = est_ms(bench, d, L, args.batch, N)
         if args.hours:
             # fixed time budget: as many bytes as the hours allow
@@ -195,10 +208,11 @@ def run(args):
                    '--test-pkl', args.pool + '.test.pkl',
                    '--save-every', str(args.save_every), '--resume',
                    '--seed', str(args.seed)]
-            if args.pool_test:
+            if args.pool_test and r['vocab_size'] == 259:
                 cmd += ['--pool-test', args.pool_test]
         else:
-            pe = 'rope' if model == 'tf_tok' else 'nope'
+            pe_arg = getattr(args, 'pe', 'auto')
+            pe = ('rope' if model == 'tf_tok' else 'nope') if pe_arg == 'auto' else pe_arg
             cmd = [py, os.path.join(ROOT, 'experiments', 'train_tf_pool.py'),
                    '--arm', r['arm'], '--pe', pe,
                    '--arch', 'mamba' if model == 'mamba_byte' else 'transformer',
@@ -287,7 +301,9 @@ def fit(args):
     # bytes/param, e.g. an iso-FLOP check, are listed but not fitted)
     tag = f"_r{args.ratio:g}{tf_arm_suffix(args) if getattr(args, 'model', 'opera') != 'opera' else opera_arm_suffix(args)}"
     excl = set(args.exclude or [])
-    wl = args.width_layers or (3 if getattr(args, 'model', 'opera') == 'mamba_byte' else 2)
+    model = getattr(args, 'model', 'opera')
+    vtoks = (getattr(args, 'variant', '') or '').strip('_').split('_')
+    wl = args.width_layers or (3 if (model == 'mamba_byte' or (model == 'opera' and 'v11' in vtoks)) else 2)
     width = [p for p in pts if p['L'] == wl and p['arm'].endswith(tag)
              and p['arm'] not in excl]
     res = {}
@@ -307,8 +323,8 @@ def fit(args):
                         else 'off-ratio')
                 print(f"  {kind} {p['arm']}: {p['bpb']:.4f} vs width-fit "
                       f"{pred:.4f} at equal compute ({100 * (p['bpb'] / pred - 1):+.1f}%)")
-    model = getattr(args, 'model', 'opera')
-    fit_tag = 'ladder_fit' if model == 'opera' else f'ladder_fit_{model}{tf_arm_suffix(args)}'
+    fit_tag = (f'ladder_fit{opera_arm_suffix(args)}' if model == 'opera'
+               else f'ladder_fit_{model}{tf_arm_suffix(args)}')
     json.dump(dict(points=pts, width_fit=res),
               open(os.path.join(RUNS, f'{fit_tag}.json'), 'w'), indent=2)
     try:
@@ -387,6 +403,10 @@ def main():
     p.add_argument('--grad-clip', type=float, default=None,
                    help='run only: passed through to repr_study.py '
                         '--grad-clip (safe to vary across --resume)')
+    p.add_argument('--pe', default='auto', choices=['auto', 'nope', 'rope'],
+                   help='--model tf_byte/tf_tok only: override PE (auto uses '
+                        'nope for tf_byte and rope for tf_tok; passing '
+                        '--pe rope with tf_byte appends _rope to arm names)')
     p.add_argument('--qk-norm', action='store_true',
                    help='--model tf_byte/tf_tok only: per-head QK-norm '
                         '(train_tf_pool.py --qk-norm), the fix for the '

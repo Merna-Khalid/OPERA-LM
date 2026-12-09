@@ -56,6 +56,7 @@ import torch
 
 from .metal_kernel import (_node_fwd_reference, _node_bwd_reference,
                            _fwd_reference)
+from .hmem_kernel import gdelta_reference
 
 try:
     import triton
@@ -319,6 +320,147 @@ if triton is not None:
         tl.store(gx_ptr + offs, gy * (4.0 * z / den + 0.1),
                  mask=mask)
 
+    @triton.jit
+    def _gdelta_fwd_kernel(
+        K_ptr, V_ptr, A_ptr, BT_ptr, R_ptr, Sck_ptr,
+        T, H, nck,
+        P: tl.constexpr, KDA: tl.constexpr, CKPT: tl.constexpr = 16,
+    ):
+        """Row/block-parallel selective-erase Gated Delta-Rule forward pass.
+        One program per (b, h) holds S [P, P] in registers across T steps and
+        writes checkpoints Sck every CKPT=16 steps."""
+        pid = tl.program_id(0)
+        b = pid // H
+        h = pid % H
+
+        offs_p = tl.arange(0, P)
+        offs_pp = offs_p[:, None] * P + offs_p[None, :]
+
+        S = tl.zeros([P, P], dtype=tl.float32)
+        kp = tl.zeros([P], dtype=tl.float32)
+
+        for ck in range(nck):
+            base_ck = ((b * nck + ck) * H + h) * (P * P)
+            tl.store(Sck_ptr + base_ck + offs_pp, S)
+            t0 = ck * CKPT
+            t1 = tl.minimum(T, t0 + CKPT)
+            for t in range(t0, t1):
+                bth = (b * T + t) * H + h
+                base_p = bth * P
+                vt = tl.load(V_ptr + base_p + offs_p)
+                kt = tl.load(K_ptr + base_p + offs_p)
+                bet = tl.load(BT_ptr + bth)
+                if KDA:
+                    ac = tl.load(A_ptr + base_p + offs_p)
+                    Sd = S * ac[None, :]
+                else:
+                    at = tl.load(A_ptr + bth)
+                    Sd = S * at
+                vh = tl.sum(Sd * kp[None, :], axis=1)
+                be = bet * (vt - vh)
+                S = Sd + be[:, None] * kp[None, :]
+                rt = tl.sum(S * kt[None, :], axis=1)
+                tl.store(R_ptr + base_p + offs_p, rt)
+                kp = kt
+
+    @triton.jit
+    def _gdelta_bwd_kernel(
+        K_ptr, V_ptr, A_ptr, BT_ptr, Sck_ptr, G_ptr, Sbuf_ptr,
+        DK_ptr, DV_ptr, DA_ptr, DBT_ptr,
+        T, H, nck,
+        P: tl.constexpr, KDA: tl.constexpr, CKPT: tl.constexpr = 16,
+    ):
+        """Chunked-16 checkpointed reverse-time adjoint for Gated Delta-Rule."""
+        pid = tl.program_id(0)
+        b = pid // H
+        h = pid % H
+
+        offs_p = tl.arange(0, P)
+        offs_pp = offs_p[:, None] * P + offs_p[None, :]
+
+        G = tl.zeros([P, P], dtype=tl.float32)
+        dk_next = tl.zeros([P], dtype=tl.float32)
+
+        for ck_rev in range(nck):
+            ck = nck - 1 - ck_rev
+            t0 = ck * CKPT
+            t1 = tl.minimum(T, t0 + CKPT)
+            cnt = t1 - t0
+
+            base_ck = ((b * nck + ck) * H + h) * (P * P)
+            S = tl.load(Sck_ptr + base_ck + offs_pp)
+            prev0 = tl.maximum(t0 - 1, 0)
+            kp0 = tl.load(K_ptr + ((b * T + prev0) * H + h) * P + offs_p)
+            kp = tl.where(t0 > 0, kp0, 0.0)
+
+            for slot in range(cnt):
+                t = t0 + slot
+                sb_row = (pid * CKPT + slot) * (P * P)
+                tl.store(Sbuf_ptr + sb_row + offs_pp, S)
+                bth = (b * T + t) * H + h
+                base_p = bth * P
+                vt = tl.load(V_ptr + base_p + offs_p)
+                kt = tl.load(K_ptr + base_p + offs_p)
+                bet = tl.load(BT_ptr + bth)
+                if KDA:
+                    ac = tl.load(A_ptr + base_p + offs_p)
+                    Sd = S * ac[None, :]
+                else:
+                    at = tl.load(A_ptr + bth)
+                    Sd = S * at
+                vh = tl.sum(Sd * kp[None, :], axis=1)
+                be = bet * (vt - vh)
+                S = Sd + be[:, None] * kp[None, :]
+                kp = kt
+
+            for rev in range(cnt):
+                slot = cnt - 1 - rev
+                t = t0 + slot
+                sb_row = (pid * CKPT + slot) * (P * P)
+                Sprev = tl.load(Sbuf_ptr + sb_row + offs_pp)
+                bth = (b * T + t) * H + h
+                base_p = bth * P
+
+                vt = tl.load(V_ptr + base_p + offs_p)
+                kt = tl.load(K_ptr + base_p + offs_p)
+                gt = tl.load(G_ptr + base_p + offs_p)
+                bet = tl.load(BT_ptr + bth)
+                prev_t = tl.maximum(t - 1, 0)
+                pt_ld = tl.load(K_ptr + ((b * T + prev_t) * H + h) * P + offs_p)
+                pt = tl.where(t > 0, pt_ld, 0.0)
+
+                if KDA:
+                    ac = tl.load(A_ptr + base_p + offs_p)
+                    Sd = Sprev * ac[None, :]
+                else:
+                    at = tl.load(A_ptr + bth)
+                    Sd = Sprev * at
+
+                vh = tl.sum(Sd * pt[None, :], axis=1)
+                er = vt - vh
+                be = bet * er
+                St = Sd + be[:, None] * pt[None, :]
+
+                G = G + gt[:, None] * kt[None, :]
+                dk_t = tl.sum(St * gt[:, None], axis=0) + dk_next
+                tl.store(DK_ptr + base_p + offs_p, dk_t)
+
+                u = tl.sum(G * pt[None, :], axis=1)
+                tl.store(DV_ptr + base_p + offs_p, bet * u)
+                tl.store(DBT_ptr + bth, tl.sum(u * er, axis=0))
+
+                bu = bet * u
+                dk_next = tl.sum(G * be[:, None] - Sd * bu[:, None], axis=0)
+                G_mod = G - bu[:, None] * pt[None, :]
+                if KDA:
+                    da_vec = tl.sum(G_mod * Sprev, axis=0)
+                    tl.store(DA_ptr + base_p + offs_p, da_vec)
+                    G = G_mod * ac[None, :]
+                else:
+                    da_sc = tl.sum(tl.sum(G_mod * Sprev, axis=1), axis=0)
+                    tl.store(DA_ptr + bth, da_sc)
+                    G = G_mod * at
+
 
 class FusedNodeTriton(torch.autograd.Function):
     """Same contract as metal_kernel.FusedNode: saves only the six
@@ -414,8 +556,135 @@ class FusedActTriton(torch.autograd.Function):
         return gy * (1.0 - th * th + 0.1)
 
 
+def _gdelta_fwd_cpu(k, v, a, bt, ckpt=16):
+    """Chunked-16 checkpointed forward pass in pure PyTorch (CPU/fallback &
+    test oracle for the Triton GDelta kernel)."""
+    B, T, H, P = k.shape
+    kda = (a.dim() == 4)
+    nck = max(1, (T + ckpt - 1) // ckpt)
+    r = torch.empty_like(k)
+    Sck = torch.empty(B, nck, H, P, P, device=k.device, dtype=k.dtype)
+    S = k.new_zeros(B, H, P, P)
+    kp = k.new_zeros(B, H, P)
+    for t in range(T):
+        if (t % ckpt) == 0:
+            Sck[:, t // ckpt] = S
+        kt, vt, at, bet = k[:, t], v[:, t], a[:, t], bt[:, t]
+        Sd = (at[:, :, None, :] if kda else at[:, :, None, None]) * S
+        vh = torch.einsum('bhij,bhj->bhi', Sd, kp)
+        S = Sd + (bet[..., None] * (vt - vh)).unsqueeze(-1) * kp.unsqueeze(-2)
+        r[:, t] = torch.einsum('bhij,bhj->bhi', S, kt)
+        kp = kt
+    return r, Sck
+
+
+def _gdelta_bwd_cpu(k, v, a, bt, Sck, gr, ckpt=16):
+    """Chunked-16 checkpointed analytic reverse-time backward in pure PyTorch."""
+    B, T, H, P = k.shape
+    kda = (a.dim() == 4)
+    nck = Sck.shape[1]
+    dk = torch.empty_like(k)
+    dv = torch.empty_like(v)
+    da = torch.empty_like(a)
+    dbt = torch.empty_like(bt)
+    G = k.new_zeros(B, H, P, P)
+    dk_next = k.new_zeros(B, H, P)
+
+    for ck in range(nck - 1, -1, -1):
+        t0 = ck * ckpt
+        t1 = min(T, t0 + ckpt)
+        if t0 >= t1:
+            continue
+        S = Sck[:, ck].clone()
+        kp = k[:, t0 - 1] if t0 > 0 else k.new_zeros(B, H, P)
+        Sbuf = []
+        for t in range(t0, t1):
+            Sbuf.append(S)
+            kt, vt, at, bet = k[:, t], v[:, t], a[:, t], bt[:, t]
+            Sd = (at[:, :, None, :] if kda else at[:, :, None, None]) * S
+            vh = torch.einsum('bhij,bhj->bhi', Sd, kp)
+            S = Sd + (bet[..., None] * (vt - vh)).unsqueeze(-1) * kp.unsqueeze(-2)
+            kp = kt
+
+        for t in range(t1 - 1, t0 - 1, -1):
+            Sprev = Sbuf[t - t0]
+            kt, vt, at, bet, gt = k[:, t], v[:, t], a[:, t], bt[:, t], gr[:, t]
+            pt = k[:, t - 1] if t > 0 else k.new_zeros(B, H, P)
+            ac = at[:, :, None, :] if kda else at[:, :, None, None]
+            Sd = ac * Sprev
+            vh = torch.einsum('bhij,bhj->bhi', Sd, pt)
+            er = vt - vh
+            be = bet[..., None] * er
+            St = Sd + be.unsqueeze(-1) * pt.unsqueeze(-2)
+
+            G = G + gt.unsqueeze(-1) * kt.unsqueeze(-2)
+            dk[:, t] = torch.einsum('bhij,bhi->bhj', St, gt) + dk_next
+            u = torch.einsum('bhij,bhj->bhi', G, pt)
+            dv[:, t] = bet[..., None] * u
+            dbt[:, t] = (u * er).sum(dim=-1)
+
+            bu = bet[..., None] * u
+            dk_next = (torch.einsum('bhij,bhi->bhj', G, be)
+                       - torch.einsum('bhij,bhi->bhj', Sd, bu))
+            G_mod = G - bu.unsqueeze(-1) * pt.unsqueeze(-2)
+            if kda:
+                da[:, t] = (G_mod * Sprev).sum(dim=-2)
+                G = G_mod * at[:, :, None, :]
+            else:
+                da[:, t] = (G_mod * Sprev).sum(dim=(-2, -1))
+                G = G_mod * at[:, :, None, None]
+    return dk, dv, da, dbt
+
+
+def _gdelta_fwd_impl(k, v, a, bt):
+    B, T, H, P = k.shape
+    kda = int(a.dim() == 4)
+    nck = max(1, (T + 15) // 16)
+    if triton_available() and k.is_cuda:
+        r = torch.empty_like(k)
+        Sck = torch.empty(B, nck, H, P, P, device=k.device, dtype=torch.float32)
+        if T > 0:
+            _gdelta_fwd_kernel[(B * H,)](
+                k, v, a, bt, r, Sck, T, H, nck,
+                P=P, KDA=kda, num_warps=(2 if P >= 32 else 1))
+        return r, Sck
+    return _gdelta_fwd_cpu(k, v, a, bt)
+
+
+def _gdelta_bwd_impl(k, v, a, bt, Sck, gr):
+    B, T, H, P = k.shape
+    kda = int(a.dim() == 4)
+    nck = Sck.shape[1]
+    if triton_available() and k.is_cuda:
+        dk = torch.empty_like(k)
+        dv = torch.empty_like(v)
+        da = torch.empty_like(a)
+        dbt = torch.empty_like(bt)
+        if T > 0:
+            Sbuf = torch.empty(B * H, 16, P * P, device=k.device, dtype=torch.float32)
+            _gdelta_bwd_kernel[(B * H,)](
+                k, v, a, bt, Sck, gr, Sbuf,
+                dk, dv, da, dbt, T, H, nck,
+                P=P, KDA=kda, num_warps=(2 if P >= 32 else 1))
+        return dk, dv, da, dbt
+    return _gdelta_bwd_cpu(k, v, a, bt, Sck, gr)
+
+
+class GDeltaTriton(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, k, v, a, bt):
+        r, Sck = _gdelta_fwd_impl(k, v, a, bt)
+        ctx.save_for_backward(k, v, a, bt, Sck)
+        return r
+
+    @staticmethod
+    def backward(ctx, gr):
+        k, v, a, bt, Sck = ctx.saved_tensors
+        return _gdelta_bwd_impl(k, v, a, bt, Sck, gr.to(k.dtype).contiguous())
+
+
 # ---------------------------------------------------------------------------
-# torch.compile safety: the two kernels are exposed as torch.library custom
+# torch.compile safety: the kernels are exposed as torch.library custom
 # ops. Called through autograd.Function directly, dynamo traces INTO the
 # Triton launches and must infer which buffers each kernel writes; on CUDA
 # that inference lost the backward's dv0/dv1/fv buffers, so the compiled
@@ -521,9 +790,49 @@ if _USE_CUSTOM_OP:
         return _fused_act_bwd_op(ctx.saved_tensors[0], gy.contiguous())
 
     _fused_act_op.register_autograd(_act_backward, setup_context=_act_setup)
+
+    @torch.library.custom_op("opera::gdelta", mutates_args=())
+    def _gdelta_op_fn(k: Tensor, v: Tensor, a: Tensor, bt: Tensor
+                      ) -> tuple[Tensor, Tensor]:
+        return _gdelta_fwd_impl(k, v, a, bt)
+
+    @_gdelta_op_fn.register_fake
+    def _(k, v, a, bt):
+        B, T, H, P = k.shape
+        nck = max(1, (T + 15) // 16)
+        return (k.new_empty(k.shape, dtype=torch.float32),
+                k.new_empty((B, nck, H, P, P), dtype=torch.float32))
+
+    @torch.library.custom_op("opera::gdelta_bwd", mutates_args=())
+    def _gdelta_bwd_op_fn(k: Tensor, v: Tensor, a: Tensor, bt: Tensor,
+                          Sck: Tensor, gr: Tensor
+                          ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        return _gdelta_bwd_impl(k, v, a, bt, Sck, gr)
+
+    @_gdelta_bwd_op_fn.register_fake
+    def _(k, v, a, bt, Sck, gr):
+        return (k.new_empty(k.shape, dtype=torch.float32),
+                v.new_empty(v.shape, dtype=torch.float32),
+                a.new_empty(a.shape, dtype=torch.float32),
+                bt.new_empty(bt.shape, dtype=torch.float32))
+
+    def _gdelta_setup(ctx, inputs, output):
+        k, v, a, bt = inputs
+        _, Sck = output
+        ctx.save_for_backward(k, v, a, bt, Sck)
+
+    def _gdelta_backward(ctx, gr, _dSck):
+        k, v, a, bt, Sck = ctx.saved_tensors
+        return _gdelta_bwd_op_fn(k, v, a, bt, Sck, gr.float().contiguous())
+
+    _gdelta_op_fn.register_autograd(_gdelta_backward, setup_context=_gdelta_setup)
+
+    def _gdelta_op(k, v, a, bt):
+        return _gdelta_op_fn(k, v, a, bt)[0]
 else:                                    # default: plain autograd.Function
     _fused_node_op = FusedNodeTriton.apply
     _fused_act_op = FusedActTriton.apply
+    _gdelta_op = GDeltaTriton.apply
 
 
 def fused_node_triton(h_l, h_r, R_L, R_R, R_O, g):
@@ -535,6 +844,13 @@ def fused_node_triton(h_l, h_r, R_L, R_R, R_O, g):
 
 def fused_act_triton(x):
     return _fused_act_op(x)
+
+
+def gdelta_triton(k, v, a, bt):
+    """Fused selective-erase Gated Delta-Rule core on CUDA (Triton) for
+    P in (4, 8, 16, 32); fp32 fallback elsewhere."""
+    kc, vc, ac, btc = (x.float().contiguous() for x in (k, v, a, bt))
+    return _gdelta_op(kc, vc, ac, btc)
 
 
 # ---------------------------------------------------------------------------
@@ -733,6 +1049,91 @@ def _test():
     else:
         print("  (3)/(4) SKIPPED: no CUDA+triton on this machine -- "
               "run on your GPU box (e.g. Kaggle)")
+
+    # (5a) GDelta analytic fallback vs gdelta_reference across P and scalar/KDA a
+    e5a_f = e5a_b = 0.0
+    for P_t in (4, 8, 16, 32):
+        for T_t in (37, 64):
+            for kda_t in (False, True):
+                B_t, H_t = 2, 3
+                kg = torch.randn(B_t, T_t, H_t, P_t, dtype=torch.float64) * 0.25
+                vg = torch.randn(B_t, T_t, H_t, P_t, dtype=torch.float64) * 0.5
+                ag = torch.rand(B_t, T_t, H_t, *( (P_t,) if kda_t else () ),
+                                dtype=torch.float64) * 0.7 + 0.1
+                bg = torch.rand(B_t, T_t, H_t, dtype=torch.float64) * 0.8
+                lvs = [t.clone().requires_grad_(True) for t in (kg, vg, ag, bg)]
+                r_c, Sck_c = _gdelta_fwd_cpu(*lvs)
+                dk_c, dv_c, da_c, db_c = _gdelta_bwd_cpu(
+                    *lvs, Sck_c, torch.ones_like(r_c))
+                # Use PyTorch autograd on gdelta_reference cast in fp64:
+                refs = [t.clone().requires_grad_(True) for t in (kg, vg, ag, bg)]
+                S_r = kg.new_zeros(B_t, H_t, P_t, P_t)
+                kp_r = kg.new_zeros(B_t, H_t, P_t)
+                rs_r = []
+                for tt in range(T_t):
+                    kr, vr, ar, br = refs[0][:, tt], refs[1][:, tt], refs[2][:, tt], refs[3][:, tt]
+                    Sd = (ar[:, :, None, :] if kda_t else ar[:, :, None, None]) * S_r
+                    vh = torch.einsum('bhij,bhj->bhi', Sd, kp_r)
+                    S_r = Sd + (br[..., None] * (vr - vh)).unsqueeze(-1) * kp_r.unsqueeze(-2)
+                    rs_r.append(torch.einsum('bhij,bhj->bhi', S_r, kr))
+                    kp_r = kr
+                r_ref = torch.stack(rs_r, dim=1)
+                r_ref.sum().backward()
+                e5a_f = max(e5a_f, (r_c - r_ref).abs().max().item())
+                e5a_b = max(e5a_b, max((a - b.grad).abs().max().item()
+                                       for a, b in zip((dk_c, dv_c, da_c, db_c), refs)))
+    # Also verify GDeltaTriton autograd / custom_op wrapper on fp32 CPU:
+    kw_g = [(torch.randn(2, 37, 3, 32) * 0.25).requires_grad_(True),
+            (torch.randn(2, 37, 3, 32) * 0.5).requires_grad_(True),
+            (torch.rand(2, 37, 3) * 0.7 + 0.1).requires_grad_(True),
+            (torch.rand(2, 37, 3) * 0.8).requires_grad_(True)]
+    rw = gdelta_triton(*kw_g)
+    (rw * 0.7).sum().backward()
+    refs_w = [t.detach().clone().requires_grad_(True) for t in kw_g]
+    (gdelta_reference(*refs_w) * 0.7).sum().backward()
+    e5a_w = max((a.grad - b.grad).abs().max().item() for a, b in zip(kw_g, refs_w))
+    print(f"  (5a) gdelta chunked-16 analytic fwd err {e5a_f:.2e}, bwd err {e5a_b:.2e}, "
+          f"wrapper fp32 err {e5a_w:.2e}")
+    assert e5a_f < 1e-12 and e5a_b < 1e-12 and e5a_w < 1e-5
+
+    # (5b) Triton gdelta kernel on CUDA (eager + torch.compile)
+    if triton_available():
+        for P_t in (4, 8, 16, 32):
+            for kda_t in (False, True):
+                torch.manual_seed(7 + P_t)
+                kc = (torch.randn(2, 37, 4, P_t, device='cuda') * 0.25).requires_grad_(True)
+                vc = (torch.randn(2, 37, 4, P_t, device='cuda') * 0.5).requires_grad_(True)
+                ac = (torch.rand(2, 37, 4, *((P_t,) if kda_t else ()),
+                                 device='cuda') * 0.7 + 0.1).requires_grad_(True)
+                bc = (torch.rand(2, 37, 4, device='cuda') * 0.8).requires_grad_(True)
+                rc = gdelta_triton(kc, vc, ac, bc)
+                (rc * 1.3).sum().backward()
+                refs_c = [t.detach().cpu().requires_grad_(True) for t in (kc, vc, ac, bc)]
+                rr = gdelta_reference(*refs_c)
+                (rr * 1.3).sum().backward()
+                ef = (rc.detach().cpu() - rr.detach()).abs().max().item()
+                eb = max((a.grad.cpu() - b.grad).abs().max().item()
+                         for a, b in zip((kc, vc, ac, bc), refs_c))
+                assert ef < 1e-4 and eb < 1e-3, f"P={P_t} kda={kda_t}: ef={ef} eb={eb}"
+        if _USE_CUSTOM_OP:
+            comp_fn = torch.compile(lambda k, v, a, b: gdelta_triton(k, v, a, b),
+                                    dynamic=False)
+            kc = (torch.randn(2, 37, 4, 32, device='cuda') * 0.25).requires_grad_(True)
+            vc = (torch.randn(2, 37, 4, 32, device='cuda') * 0.5).requires_grad_(True)
+            ac = (torch.rand(2, 37, 4, device='cuda') * 0.7 + 0.1).requires_grad_(True)
+            bc = (torch.rand(2, 37, 4, device='cuda') * 0.8).requires_grad_(True)
+            rc = comp_fn(kc, vc, ac, bc)
+            (rc * 1.3).sum().backward()
+            refs_c = [t.detach().cpu().requires_grad_(True) for t in (kc, vc, ac, bc)]
+            (gdelta_reference(*refs_c) * 1.3).sum().backward()
+            eb_c = max((a.grad.cpu() - b.grad).abs().max().item()
+                       for a, b in zip((kc, vc, ac, bc), refs_c))
+            assert eb_c < 1e-3, f"compiled gdelta_triton custom_op err {eb_c}"
+            print(f"  (5b) Triton gdelta_triton P in (4,8,16,32) eager & compiled OK (comp err {eb_c:.2e})")
+        else:
+            print("  (5b) Triton gdelta_triton P in (4,8,16,32) eager OK")
+    else:
+        print("  (5b) SKIPPED: no CUDA+triton on this machine")
     print("  ALL PASS")
 
 
