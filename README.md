@@ -18,37 +18,41 @@ inferred — it is the shape of the computation. We call this **position is
 structure**.
 
 **No attention, by design.** OPERA uses no softmax attention, no linear
-attention, and no attention over layers. In-context recall comes instead
-from a **gated quaternion holographic memory**:
-- **Write:** each position binds the key of the previous token to the
-  value of the current one with the Hamilton product, and adds the result
-  to a per-slot superposition. A learned, data-dependent forget gate
-  controls how fast each slot decays.
-- **Read:** unbinding with the conjugate of the current key retrieves the
-  value that followed it.
+attention, and no attention over layers. In-context recall comes from an
+attention-free **fast-weight holographic memory**:
+- In **OPERA-v10 / v11 (flagship)**: sequential **`sheaf_seq` blocks**
+  where a Fenwick Spinor Tree + causal sheaf coboundary frame feeds a
+  **rank-$P$ selective-erase Gated Delta-Rule (`GDelta`, `P=32`)** memory
+  with short conv (`K=4`), low-rank value interpolation (`V0-lerp`),
+  `Peri-LN SwiGLU`, convex dense stream residual (`DenseStream`), and (for
+  raw bytes) a multi-scale `3/5`-gram causal gated **byte stem**
+  (`byte_stem_dim`).
+- In **OPERA-v8 (5M–385M ladder)**: a **gated quaternion holographic
+  memory** (`hmem_rule='hebbian'`) binding adjacent key/value spinors in a
+  per-slot superposition with data-dependent decay.
 
-The memory is a fixed-size vector state: O(1) per token, with no cache
-that grows with length. It took the model from chance to 97–100% on
-associative recall (MQAR) and improves byte-level language modeling
-(see [Current results](#current-results-byte-level-simple-english-wikipedia)).
+Both memories use a fixed-size state ($O(1)$ per token, no KV cache that
+grows with sequence length) while taking associative recall (MQAR) from
+chance to 97–100% and lifting long-range byte language modeling (see
+[OPERA-v11 results](#opera-v11-sheaf-sequential-gdelta-and-byte-stem-dec-2026)).
 
 ```python
 import torch
-from opera_lm import OperaSpinorFenwickTree
+from opera_lm import OperaSpinorFenwickTree, opera_v11_arch_kwargs
 
-# The current model: byte-level (259 ids), stream head, gated memory
-model = OperaSpinorFenwickTree(vocab_size=259, d=512, nb=128, num_layers=2,
-                               pe_mode='none', fold_mode='left',
-                               rot_mode='free', head_mode='stream',
-                               fold_impl='downsweep',
-                               hmem_nb=128, hmem_decay='gated')
+# Flagship OPERA-v11 (5.68M params at d=320, L=3): sheaf_seq + P=32 GDelta + byte stem
+model = OperaSpinorFenwickTree(
+    vocab_size=259, d=320, num_layers=3, **opera_v11_arch_kwargs(320, 3)
+)
 ids = torch.randint(3, 259, (2, 1024))
 lengths = torch.tensor([1024, 700])
-logits = model(ids, lengths).logits[-1] # final-layer logits [2, 1024, 259]
+logits = model(ids, lengths).logits[-1]  # final-layer logits [2, 1024, 259]
 ```
 
-Add `use_metal=True` on Apple Silicon or `use_triton=True` on CUDA for the
-fused kernels. The math is identical (selftested).
+Add `use_metal=True` on Apple Silicon or `use_triton=True` on CUDA (with
+`OPERA_TRITON_CUSTOM_OP=1` when using `torch.compile`) for the fused
+compose, activation, and `GDelta` (`P in {4, 8, 16, 32}`) kernels. The math
+is identical (selftested).
 
 The trained 172M chat model is on the Hub — raw bytes in, raw bytes out,
 no tokenizer at inference either:
@@ -79,32 +83,41 @@ python examples/train_toy.py    # trains on random tokens, no download
 
 ## What's in the package
 
-- **`opera_lm.model`** — `OperaSpinorFenwickTree`, the complete model (all
-  arms below), plus the functional helpers (`fenwick_blocks`, quaternion
-  ops, `geometric_product`, `associative_scan`, `count_params`).
+- **`opera_lm.model`** — `OperaSpinorFenwickTree`, `opera_v11_arch_kwargs`
+  (canonical proportional `OPERA-v11` / `OPERA-v10tok` configs), plus the
+  functional helpers (`fenwick_blocks`, quaternion ops,
+  `geometric_product`, `associative_scan`, `count_params`).
 - **`opera_lm.incremental`** — `OperaDecoder`: Fenwick-incremental
   decoding at O(L log T) compose nodes per token (vs O(L T log T) for a
-  full re-forward; ~13× faster at T=128, growing with T). Exact vs the
-  full forward (selftested, atol 1e-5); `fold_mode='left'` only.
+  full re-forward; ~13× faster at T=128, growing with T). Supports both
+  legacy folds and full `OPERA-v11` (`sheaf_seq`, `GDelta` `P=32`,
+  `byte_stem_dim`, `DenseStream`, `V0-lerp`, `Peri-LN`). Exact vs the full
+  forward (selftested, atol 1e-5); `fold_mode='left'` only.
 - **`opera_lm.muon`** — `Muon` (Newton-Schulz orthogonalized momentum,
-  batched per 3×3 map for `rot_free`) + `split_muon_params`: the T0.1
-  optimizer arm, toy-gate validated (+38.4 PPL over AdamW at lr 0.02).
+  batched per 3×3 map for `rot_free`) + `split_muon_params` (including
+  exclusions for conv taps, norms, and decay logits).
 - **`opera_lm.losses`** — `lm_loss`, `train_lm_loss` (with unbiased
-  auxiliary-position subsampling), `msup_loss`.
+  auxiliary-position subsampling and optional `mtp_k` multi-token
+  prediction), `msup_loss`.
 - **`opera_lm.train`** — the full research training loop (`train()`),
-  with GPU-resident data, exact batch-stream checkpoint resume, and
-  bucketed length-extrapolation evaluation.
+  with GPU-resident data, exact batch-stream checkpoint resume, tail SWA
+  (`swa_frac`), `mtp_k` heads, bucketed length-extrapolation evaluation, and
+  `DenseStream` / RMT spectral diagnostics.
 - **`opera_lm.data`** — the Wikipedia loaders (`load_data`), needs the
   `[data]` extra.
 - **`opera_lm.metal_kernel`** — optional fused Metal (Apple Silicon)
   kernels for the compose node; used only when `use_metal=True`.
-- **`opera_lm.triton_kernel`** — the same compose-node kernel ported to
-  Triton for CUDA (`use_triton=True`); `python -m opera_lm.triton_kernel
-  --test` checks it against the reference on your GPU.
-- **`opera_lm.hmem_kernel`** — fused Metal kernels for the holographic
-  memory: the whole read (key normalization, gates, bind, decayed
-  superposition, unbind) in one kernel with an analytic backward, plus
-  the causal short convolution. PyTorch reference path everywhere else.
+- **`opera_lm.triton_kernel`** — fused CUDA Triton kernels for the compose
+  node (`fused_node_triton`), overflow-safe activation (`fused_act_triton`),
+  and selective-erase `Gated Delta-Rule` (`gdelta_triton`, `P in {4, 8, 16,
+  32}`, chunked-16 checkpointed backward), with `torch.library.custom_op`
+  wrappers under `OPERA_TRITON_CUSTOM_OP=1` for `torch.compile` safety;
+  `python -m opera_lm.triton_kernel --test` checks them against reference.
+- **`opera_lm.hmem_kernel`** — row-parallel SIMD Metal kernels (`mps`) and
+  Triton dispatch (`cuda`) for selective-erase `GDelta` (`gdelta_core`,
+  `gdelta_qk_core`, `gdelta_qkv_core`), fused Metal quaternion Hebbian
+  memory (`hmem_core`), and causal short depthwise convolution
+  (`causal_dwconv`). PyTorch reference path everywhere else.
 - **`opera_lm.packed`** — memory-mapped sequence pools
   (`PackedBatchSource`) for corpora too large to hold in RAM, with exact
   batch-stream resume.
@@ -160,12 +173,26 @@ Full design, derivation and results:
 
 | parameter | default | meaning |
 |---|---|---|
-| `hmem_nb` | `0` | `n>0`: n quaternion memory slots per layer (use `d/4`). Write = unit key(t−1) ⊗ value(t) × write gate; read = conj(key(t)) ⊗ memory → LayerNorm → projection → zero-init gain (exactly the base model at init) |
-| `hmem_decay` | `'none'` | `'gated'`: a data-dependent forget gate per slot (the recommended setting — it fixes the long-range droop of the plain sum); `'fixed'`: learned per-slot decay, content-independent |
-| `hmem_conv` | `0` | `K>0`: causal depthwise short convolution (zero-init taps) over the memory's projections; null at the current scale |
+| `hmem_nb` | `0` | `n>0`: memory heads/slots per layer (`round(37*d/320)` in `v11`; `d/4` in `v8`) |
+| `hmem_rule` | `'hebbian'` | `'gdelta'` (rank-$P$ selective-erase Gated Delta-Rule, used in `OPERA-v10/v11`), `'gdelta_qk'`, `'gdelta_qkv'`, or `'hebbian'` (quaternion binding, used in `v8`) |
+| `hmem_delta_p` | `4` | state rank $P$ per head in `'gdelta'` (`P=32` in `OPERA-v10/v11`; Metal & Triton support `P in {4, 8, 16, 32}`) |
+| `hmem_decay` | `'none'` | `'gated'` (data-dependent forget gate — recommended; fixes long-range droop and preserves intra-word morphological resets), `'log_gated'` (Mamba-2 exponential decay, falsified on bytes), or `'fixed'` |
+| `hmem_conv` | `0` | `K>0`: causal depthwise short conv over Q/K/V (`hmem_conv=4` in `v10/v11`) |
+| `block_mode` | `'coupled'` | `'sheaf_seq'` (`OPERA-v10/v11`: Fenwick + causal sheaf coboundary frame $\to$ sequential `GDelta` fiber $\to$ `Peri-LN SwiGLU`), `'clean_split'`, or `'coupled'` |
+| `byte_stem_dim` | `0` | `>0` (`112` at `d=320` in `v11`): multi-scale causal gated `3/5`-gram byte-ngram stem (`RMSNorm -> SiLU(DWConv_3(u)) * DWConv_5(v) -> PeriStemNorm`) lifting `L0` embedding rank |
+| `peri_ln` / `dense_stream` | `False` | `Peri-LN` residual branch normalization (`(n_res*L)^-0.5` init) and `'convex'` softmax layer-skip fusion across layers (`OPERA-v10/v11`) |
+| `hmem_v0_lerp` | `False` | low-rank value residual interpolation from Layer 0 (`hmem_v0_rank >= 32`) |
+| `ffn_type` / `ffn_dim` | `'gelu', 0` | `'swiglu'` with `ffn_dim=d` (`OPERA-v10/v11`) |
+| `trim_fusion_gate` | `False` | 2-channel linear fold fusion gate (`node_product='none'`, `stream_conv=4`) |
 
-Memory cost after kernel fusion: 1.24× the base model's training step at
-d512 (it was 1.95× before the fused kernels).
+Training-side flagship additions in `train()`: `mtp_k=4` (`mtp_weight=0.3`),
+tail stochastic weight averaging (`swa_frac=0.20, swa_every=25`), and
+`aux_weight=0.0` (final-layer head only). Use
+`opera_v11_arch_kwargs(d, num_layers, token_mode=False)` to instantiate any
+width proportionally.
+
+Memory + `sheaf_seq` overhead after Metal/Triton fusion stays `~1.0–1.24×`
+the base compose step across `d=320..1024`.
 
 ### v9 training arms — train the tree as a tree
 
@@ -261,7 +288,11 @@ selftested).
 
 ### Recommended starting points
 
-- **The current model (byte-level, with memory):** the quickstart above —
+- **OPERA-v11 (current flagship, byte-level):** use the quickstart above —
+  `opera_v11_arch_kwargs(d, num_layers)` (`sheaf_seq`, `P=32` `GDelta`,
+  `hmem_conv=4`, `stream_conv=4`, `Peri-LN` `SwiGLU`, `DenseStream('convex')`,
+  `V0-lerp`, `byte_stem_dim`), trained with `Muon` + `MTP-4` + `SWA` (`aux_weight=0.0`)
+- **OPERA-v8 ladder line (`5M–385M` FineWeb-Edu):**
   `vocab_size=259, pe_mode='none', fold_mode='left', rot_mode='free',
   head_mode='stream', fold_impl='downsweep', hmem_nb=d/4,
   hmem_decay='gated'`, trained with Muon (`optimizer='muon',
@@ -273,6 +304,53 @@ selftested).
   self-test suite (`python -m opera_lm.selftest`) anchors equivalence,
   causality, and param budgets for all of them — extend it when you add
   your own.
+
+## OPERA-v11: Sheaf-Sequential `GDelta` and Byte Stem (Dec 2026)
+
+Controlled `9,000`-step Chinchilla showdown (`batch=8`, `T=1,024`, `73.7M`
+unpadded bytes from `assets/packed_bytes_T1024_all`, `seed=42`, `nan_skips=0`,
+~`5.68M` params) against the matched `RoPE + QK-Norm + Muon` byte
+Transformer, Stage-0 `OPERA` (`gd_p8_h200`), and pure `Gated DeltaNet`
+(`tree_mode='off'`):
+
+| Arm (`9,000` steps) | Configuration (`~5.7M` params) | In-Length BPB (`<=1024`) | `4k` OOD `1–1024` | `4k` OOD `1025–2048` | `4k` OOD `2049–4096` (`4k/1k`) |
+|---|---|---|---|---|---|
+| **`v11c_bytestem_only_p32_pool_9k`** | **`OPERA-v11` (`sheaf_seq` + `P=32` `GDelta` + Byte Stem, `pe=none`)** | **`1.3698`** | **`0.8279`** | **`0.7900`** (`0.954×`) | **`0.7729`** (`0.934×`) |
+| `v10_sheaf_seq_p32_pool_9k` | `OPERA-v10` (`sheaf_seq` + `P=32` `GDelta`, no byte stem) | `1.3738` | `0.8295` | `0.7933` (`0.956×`) | `0.7748` (`0.934×`) |
+| `tf_rope_5m_best_pool_9k` | Byte Transformer (`RoPE + QK-Norm + Muon`, `L=4`) | `1.4296` | `0.8611` | `0.8431` (`0.979×`) | `0.9386` (`1.090×`) |
+| `gd_p8_h200_pool_9k` | Stage-0 `OPERA` (`hebbian` / `gdelta` `P=8`, `L=2`) | `1.4367` | `0.8681` | `0.8375` (`0.965×`) | `0.8166` (`0.941×`) |
+
+- **`OPERA-v11` wins both in-length and `4k` OOD:** **`−0.0598 BPB`** ahead
+  of `RoPE + QK-Norm + Muon` on held-out in-length bytes (`1.3698` vs
+  `1.4296`), and **`−0.1657 BPB`** ahead at `4×` trained context (`0.7729` vs
+  `0.9386`, improving monotonically as context grows).
+- **Held-out regime probe (`test_long[:24]`):** `v11c_bytestem_only_p32_pool_9k`
+  beats `RoPE + QK-Norm + Muon` across every slice (`total 1.5192 vs 1.5919`;
+  `rep<=32: 1.5489 vs 1.6403`; `rep33..256: 1.2605 vs 1.3027`;
+  `rep257..1024: 1.4557 vs 1.5190`; `novel: 1.5871 vs 1.6674`;
+  `WordStart: 3.7242 vs 3.8388`; `MidWord: 1.1475 vs 1.2096`;
+  `SpacePunct: 0.8578 vs 0.9289`).
+- **Step-by-step `3k` `v11` ablations (`1.5130` `v10` base):**
+  `v11a` (`+ PeriCobNorm`) `1.5122 BPB` (`−0.0008`, balanced coboundary
+  variance share `83% → 60%`); `v11b` (`+ hmem_decay='log_gated'`) `1.5204 BPB`
+  (`+0.0074`, **falsified** — blocking space resets collapses `L0` key rank);
+  `v11c` (`+ byte_stem_dim=112, H=37`) **`1.5066 BPB`** (`−0.0064`, lifts
+  post-stem `L0` subspace PR `15.2 → 18.9` and key PR `4.20 → 5.25` at `9k`).
+
+**Reproduce `v11` locally** (`--device mps` or `--device cuda`) **or run the
+multi-rung CUDA ladder in [`colab/OPERA_v11_Scale.ipynb`](colab/OPERA_v11_Scale.ipynb):**
+
+```bash
+python experiments/repr_study.py --arms v11c_bytestem_only_p32_pool_9k \
+    --steps 9000 --batch 8 --packed assets/packed_bytes_T1024_all \
+    --test-pkl assets/packed_bytes_T1024_all.test.pkl --save-every 1000 --resume
+```
+
+**Honesty box.** The controlled `v10`/`v11` showdown above is single-seed at
+`~5.68M` params on the SimpleWiki packed byte pool (`73.7M` bytes). The
+multi-rung `5.7M → 88M` FineWeb-Edu 4-way CUDA scaling study (`OPERA-v11` vs
+`tf_byte` `RoPE+QK-Norm+Muon` vs `MambaByte` vs `tf_tok` BPE + `OPERA-v10tok`
+BPE control) is implemented in `colab/OPERA_v11_Scale.ipynb` and ready to run.
 
 ## Current results (byte-level, Simple English Wikipedia)
 
@@ -437,11 +515,11 @@ attention's cost grows quadratically and OPERA's grows O(T log T).
 decontaminated NoPE comparison and multi-seed replication are on the
 roadmap below, and numbers from the original split should be read with
 that caveat. (2) All results are ~22M params, single corpus, word-level
-vocab — not comparable to subword-tokenized literature PPLs. (3) OPERA is
-currently ~3× slower per step than the transformer despite 20–40× fewer
-FLOPs: a kernel-maturity gap, not an asymptotic one. (4) OPERA does not
-beat transformers; this package exists so the mechanism, the instruments,
-and the results can be examined and built on.
+vocab — not comparable to subword-tokenized literature PPLs. (3) At that early
+fold-only stage, OPERA was ~3× slower per step than the transformer and did not
+yet beat transformers — see the [`OPERA-v11` section above](#opera-v11-sheaf-sequential-gdelta-and-byte-stem-dec-2026)
+for the subsequent `sheaf_seq` + `GDelta` (`P=32`) + byte-stem architecture and
+fused Metal/Triton kernels.
 
 ## The falsification record
 
@@ -476,51 +554,49 @@ writing (`docs/` contains the pre-registrations):
   (`hmem_key_norm='global'`), scale-balanced product
   (`product_scale='balanced'`), alternative `rot_free` optimizers
   (`rot_opt='adamw'/'rotor'`), leaf change-of-frame (`frame_mode='linear'`),
-  `stream_conv=4`, `ctx_trace`, and SOAP's 3k-step advantage washing out
-  to parity with Muon by 9k steps.
+  and SOAP's 3k-step advantage washing out to parity with Muon by 9k steps.
+  (Note: `hmem_conv=4` and `stream_conv=4`, which were neutral/mixed with
+  quaternion Hebbian memory, turn strongly positive once paired with
+  selective-erase `GDelta` + `sheaf_seq`.)
+- **Dec 2026 Stages 1–5 & `OPERA-v11` falsifications:**
+  - `tree_mode='off'` ablation (`OPERA-GDelta_v3_Structural_prereg.md` /
+    Stages 3–5): removing the Fenwick tree loses `−0.0258 BPB` (`1.6354`
+    vs `1.6096` at `3k`), confirming tree + `GDelta` synergy.
+  - Dynamic byte chunking (`chunk_mode='spacebyte'` and `'hnet'`,
+    `OPERA_Stage5_HOPERA_prereg.md`): routing entropy on byte boundaries at
+    iso-compute (`15M` pooled FLOPs) lags flat `sheaf_seq` (`1.5740` vs
+    `1.5130 BPB` at `3k`).
+  - `hmem_decay='log_gated'` (`v11b`, `OPERA_v11_Bottleneck_Ablations_prereg.md`):
+    Mamba-2 exponential decay preserves longer head half-lives (`42` vs `37`
+    heads `>64` bytes) but prevents `SpacePunct` morphological resets,
+    collapsing `L0` key rank (`4.13 → 3.22`) and regressing `+0.0074 BPB`.
 
 ## Research record
 
-- `docs/OPERA_Paper_Draft_v2.3.md` — **current preprint draft**
-  (byte-level scaling from 5M to 385M, holographic memory, transformer
-  baselines, `rot_free` audit, and the `node_product` falsification);
-  `docs/OPERA_Paper_Draft_v2.2.md` and `docs/OPERA_Paper_Draft_v1.3.md`
-  (22M word-level / 155M chat) are earlier drafts; `docs/opera_paper_draft_v1.md`
-  … `v1_2.md` are archived early versions
-- `docs/OPERA_Mechanisms_Guide.md` — **start here**: every arm, fold,
-  geometry knob, and optimization knob explained, with its research
-  status (incumbent / validated / falsified / exploratory)
-- `docs/OPERA_Recall_Research_2026-09-24.md` — **the current line**:
-  the recall diagnosis (MQAR), the quaternion holographic memory, its
-  gated decay, the fused kernels, the scale-up to 385M, and the Nov 2026
-  depth/product ablations (§8h–§8i)
-- `docs/OPERA_Speed_and_Design_2026-09-24.md` — kernel and fold speed
-  work (downsweep fold, fused Metal kernels, width vs depth cost)
+- [`docs/OPERA_Architecture_Ledger.md`](docs/OPERA_Architecture_Ledger.md) — **current experimental ledger** (Stages 0–5, `OPERA-v10`, and `OPERA-v11` `3k`/`9k` ablations & forensics)
+- [`docs/OPERA_v10_Theoretical_Revision_prereg.md`](docs/OPERA_v10_Theoretical_Revision_prereg.md) & [`docs/OPERA_v11_Bottleneck_Ablations_prereg.md`](docs/OPERA_v11_Bottleneck_Ablations_prereg.md) — **v10/v11 derivations & `9k` Chinchilla showdown**
+- [`docs/OPERA_Stage4_Frontier_prereg.md`](docs/OPERA_Stage4_Frontier_prereg.md), [`docs/OPERA_Stage5_HOPERA_prereg.md`](docs/OPERA_Stage5_HOPERA_prereg.md), [`docs/OPERA_Lattice_prereg.md`](docs/OPERA_Lattice_prereg.md), [`docs/OPERA_GDelta_prereg.md`](docs/OPERA_GDelta_prereg.md) — pre-registered design & diagnostic logs from `GDelta` through `sheaf_seq`
+- [`docs/OPERA_Mechanisms_Guide.md`](docs/OPERA_Mechanisms_Guide.md) — every arm, fold, geometry knob, and optimization knob explained
+- [`docs/OPERA_Recall_Research_2026-09-24.md`](docs/OPERA_Recall_Research_2026-09-24.md) — the recall diagnosis (MQAR), quaternion holographic memory, gated decay, `v8` scale-up to 385M, and `rot_free` audit
+- [`docs/OPERA_Speed_and_Design_2026-09-24.md`](docs/OPERA_Speed_and_Design_2026-09-24.md) — kernel and fold speed work (downsweep fold, fused Metal kernels, width vs depth cost)
 - `docs/OPERA_Literature_Scan_2026-09-24.md`,
   `docs/OPERA_Redundancy_Research_2026-09-24.md`,
   `docs/OPERA_Readout_survey.md` — the surveys behind the stream head,
   the memory and the null arms
-- `docs/OPERA_Technical_Reference.md` — the mathematical foundation
-  (operads, SO(3), Schur's lemma fusion)
-- `docs/OPERA_Resonance_Framework.md` — phase-locking formulation
-- `docs/OPERA_Scan_Arm_Design.md` — the associative-scan arm
-- `docs/OPERA_v9_tree_prereg.md` — the tree-training line (with outcomes)
-- `docs/OPERA_v8.10_timeline_prereg.md` — the timeline arms (falsified)
+- `docs/OPERA_Technical_Reference.md`, `docs/OPERA_Resonance_Framework.md`,
+  `docs/OPERA_Scan_Arm_Design.md`, `docs/OPERA_v9_tree_prereg.md`,
+  `docs/OPERA_v8.10_timeline_prereg.md` — mathematical foundation and earlier lines
 
 ## Roadmap
 
-- Run the full multi-rung AdamW byte-transformer and MambaByte ladders
-  prepared in `colab/OPERA_Baselines.ipynb` alongside active-node
-  (`rot_free` fixed, `node_product='none'` vs `'quat'`) OPERA runs
-- Carry the FineWeb-Edu ladder to the 1B rung (compute request:
-  `docs/OPERA_Compute_Request.md`)
-- Long context at scale: train 8k, evaluate 16k–64k, where O(T log T)
-  and O(T²) actually diverge
-- Depth > 2 at scale (`aux_anneal_frac=0.5` brings L=4 to parity with
-  L=2 at d512/9.5M on eager MPS; untested at scale)
-- A Triton kernel for the holographic memory (it runs as the PyTorch
-  reference under `torch.compile` on CUDA today)
-- Multi-seed replication of the scale results
+- Run the full 4-way FineWeb-Edu scaling comparison in
+  [`colab/OPERA_v11_Scale.ipynb`](colab/OPERA_v11_Scale.ipynb): `OPERA-v11`
+  (`5.7M–88M`, `L=3` + `384×6` depth check) vs `RoPE + QK-Norm + Muon` byte
+  Transformer vs `MambaByte` vs BPE Transformer + `OPERA-v10tok` BPE control
+  (powered by the new CUDA Triton `GDelta` `P=32` kernel)
+- Carry the `OPERA-v11` ladder to `385M–1B` and long-context training/eval
+  (`8k–64k`, where $\mathcal{O}(T \log T)$ and $\mathcal{O}(T^2)$ diverge cleanly)
+- Multi-seed replication of the `v11` and scale results
 - Decontaminated-split re-measurement of the 22M word-level comparisons,
   with position curves
 - `msup` + curriculum at the 22M rung (toy-rung win: −9.87 PPL)
