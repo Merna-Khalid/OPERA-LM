@@ -435,6 +435,136 @@ class OperaOutput(NamedTuple):
     energy: Optional[list] = None
 
 
+class ByteCodecBlock(nn.Module):
+    """Lightweight causal byte-level Gated DeltaNet + SwiGLU codec block for H-OPERA."""
+
+    def __init__(self, d_b, h_b, p_b, ffn_b, use_metal=False,
+                 codec_rule='gdelta_qkv', peri_scale=0.5):
+        super().__init__()
+        assert codec_rule in ('gdelta', 'gdelta_qkv')
+        self.d_b = int(d_b)
+        self.h_b = int(h_b)
+        self.p_b = int(p_b)
+        self.ffn_b = int(ffn_b)
+        self.use_metal = bool(use_metal)
+        self.codec_rule = codec_rule
+        D_b = self.h_b * self.p_b
+        self.stream_conv_w = nn.Parameter(torch.zeros(self.d_b, 4))
+        self.in_norm = nn.RMSNorm(self.d_b, eps=1e-6)
+        if codec_rule == 'gdelta_qkv':
+            self.q_proj = nn.Linear(self.d_b, D_b, bias=False)
+            self.hmem_conv_w = nn.Parameter(torch.zeros(3 * D_b, 4))
+        else:
+            self.q_proj = None
+            self.hmem_conv_w = nn.Parameter(torch.zeros(2 * D_b, 4))
+        self.k_proj = nn.Linear(self.d_b, D_b, bias=False)
+        self.v_proj = nn.Linear(self.d_b, D_b, bias=False)
+        hl = 4.0 * (128.0 ** (torch.arange(self.h_b, dtype=torch.float32)
+                              / max(self.h_b - 1, 1)))
+        lam = 0.5 ** (1.0 / hl)
+        self.decay_logit = nn.Parameter(torch.log(lam) - torch.log1p(-lam))
+        self.forget_gate = nn.Linear(self.d_b, self.h_b, bias=False)
+        self.beta_gate = nn.Linear(self.d_b, self.h_b, bias=True)
+        with torch.no_grad():
+            self.forget_gate.weight.zero_()
+            self.beta_gate.weight.zero_()
+            self.beta_gate.bias.zero_()
+        self.out_norm = nn.RMSNorm(D_b, eps=1e-6)
+        self.o_proj = nn.Linear(D_b, self.d_b, bias=False)
+        self.peri_mem_norm = nn.RMSNorm(self.d_b, eps=1e-6)
+        self.ffn_norm = nn.RMSNorm(self.d_b, eps=1e-6)
+        self.ffn_in = nn.Linear(self.d_b, 2 * self.ffn_b, bias=False)
+        self.ffn_out = nn.Linear(self.ffn_b, self.d_b, bias=False)
+        self.peri_ffn_norm = nn.RMSNorm(self.d_b, eps=1e-6)
+        with torch.no_grad():
+            self.peri_mem_norm.weight.fill_(float(peri_scale))
+            self.peri_ffn_norm.weight.fill_(float(peri_scale))
+
+    def forward(self, x):
+        from .hmem_kernel import causal_dwconv, gdelta_core, gdelta_qkv_core
+        B, T, _ = x.shape
+        H, P = self.h_b, self.p_b
+        D_b = H * P
+        x = causal_dwconv(x, self.stream_conv_w)
+        u = self.in_norm(x)
+        if self.codec_rule == 'gdelta_qkv':
+            qkv = causal_dwconv(
+                torch.cat([self.q_proj(u), self.k_proj(u), self.v_proj(u)], dim=-1),
+                self.hmem_conv_w)
+            qr, kr, vr = qkv[..., :D_b], qkv[..., D_b:2 * D_b], qkv[..., 2 * D_b:]
+            q = F.normalize(F.silu(qr.float()).reshape(B, T, H, P), dim=-1)
+            k = F.normalize(F.silu(kr.float()).reshape(B, T, H, P), dim=-1)
+            v = vr.float().reshape(B, T, H, P)
+            a = torch.sigmoid(self.decay_logit.float() + self.forget_gate(u).float())
+            bt = torch.sigmoid(self.beta_gate(u).float())
+            r = gdelta_qkv_core(k, q, v, a, bt)
+        else:
+            kv = causal_dwconv(
+                torch.cat([self.k_proj(u), self.v_proj(u)], dim=-1),
+                self.hmem_conv_w)
+            kr, vr = kv[..., :D_b], kv[..., D_b:]
+            k = F.normalize(kr.float().reshape(B, T, H, P), dim=-1)
+            v = vr.float().reshape(B, T, H, P)
+            a = torch.sigmoid(self.decay_logit.float() + self.forget_gate(u).float())
+            bt = torch.sigmoid(self.beta_gate(u).float())
+            r = gdelta_core(k, v, a, bt)
+        rn = self.out_norm(r.reshape(B, T, D_b)).to(x.dtype)
+        x = x + self.peri_mem_norm(self.o_proj(rn))
+        uf = self.ffn_norm(x)
+        u1, u2 = self.ffn_in(uf).chunk(2, dim=-1)
+        return x + self.peri_ffn_norm(self.ffn_out(F.silu(u1) * u2))
+
+    def step_one(self, x_t, st):
+        """Incremental single-token step mirroring forward() for x_t [d_b]."""
+        H, P = self.h_b, self.p_b
+        D_b = H * P
+        if not st:
+            st['sconv'] = x_t.new_zeros(4, self.d_b, dtype=torch.float32)
+            st['S'] = x_t.new_zeros(H, P, P, dtype=torch.float32)
+            if self.codec_rule == 'gdelta_qkv':
+                st['qkv_conv'] = x_t.new_zeros(4, 3 * D_b, dtype=torch.float32)
+            else:
+                st['kv_conv'] = x_t.new_zeros(4, 2 * D_b, dtype=torch.float32)
+                st['kprev'] = x_t.new_zeros(H, P, dtype=torch.float32)
+        h_sc = torch.cat([x_t.float().unsqueeze(0), st['sconv'][:3]], dim=0)
+        st['sconv'] = h_sc
+        x_c = (x_t.float() + (h_sc * self.stream_conv_w.float().t()).sum(0)).to(x_t.dtype)
+        u = self.in_norm(x_c)
+        a = torch.sigmoid(self.decay_logit.float() + self.forget_gate(u).float())
+        bt = torch.sigmoid(self.beta_gate(u).float())
+        if self.codec_rule == 'gdelta_qkv':
+            qkv_raw = torch.cat([self.q_proj(u), self.k_proj(u), self.v_proj(u)], dim=-1)
+            h_qc = torch.cat([qkv_raw.float().unsqueeze(0), st['qkv_conv'][:3]], dim=0)
+            st['qkv_conv'] = h_qc
+            qkv = (qkv_raw.float() + (h_qc * self.hmem_conv_w.float().t()).sum(0))
+            q = F.normalize(F.silu(qkv[:D_b]).reshape(H, P), dim=-1)
+            k = F.normalize(F.silu(qkv[D_b:2 * D_b]).reshape(H, P), dim=-1)
+            v = qkv[2 * D_b:].reshape(H, P)
+            S_dec = a[:, None, None] * st['S']
+            v_hat = torch.einsum('hij,hj->hi', S_dec, k)
+            S = S_dec + (bt[:, None] * (v - v_hat)).unsqueeze(-1) * k.unsqueeze(-2)
+            st['S'] = S
+            r = torch.einsum('hij,hj->hi', S, q)
+        else:
+            kv_raw = torch.cat([self.k_proj(u), self.v_proj(u)], dim=-1)
+            h_kc = torch.cat([kv_raw.float().unsqueeze(0), st['kv_conv'][:3]], dim=0)
+            st['kv_conv'] = h_kc
+            kv = (kv_raw.float() + (h_kc * self.hmem_conv_w.float().t()).sum(0))
+            k = F.normalize(kv[:D_b].reshape(H, P), dim=-1)
+            v = kv[D_b:].reshape(H, P)
+            S_dec = a[:, None, None] * st['S']
+            v_hat = torch.einsum('hij,hj->hi', S_dec, st['kprev'])
+            S = S_dec + (bt[:, None] * (v - v_hat)).unsqueeze(-1) * st['kprev'].unsqueeze(-2)
+            st['S'] = S
+            st['kprev'] = k
+            r = torch.einsum('hij,hj->hi', S, k)
+        rn = self.out_norm(r.reshape(D_b)).to(x_c.dtype)
+        x_m = x_c + self.peri_mem_norm(self.o_proj(rn))
+        uf = self.ffn_norm(x_m)
+        u1, u2 = self.ffn_in(uf).chunk(2, dim=-1)
+        return x_m + self.peri_ffn_norm(self.ffn_out(F.silu(u1) * u2))
+
+
 # ============================================================================
 # OPERA v7.9 — Spinor Tree
 # ============================================================================
@@ -474,7 +604,15 @@ class OperaSpinorFenwickTree(nn.Module):
                  hmem_tree_cond=False, hmem_head_norm=False,
                  fenwick_attn_heads=0,
                  hmem_lattice=False, tree_lattice=False, dense_stream=False,
-                 peri_ln=False, hmem_v0_lerp=False, hmem_v0_rank=32):
+                 peri_ln=False, hmem_v0_lerp=False, hmem_v0_rank=32,
+                 hmem_kda_decay=False, hmem_kda_rank=32,
+                 hmem_beta_init_bias=0.0, hmem_og_rank=32,
+                 hymba_sym_norm=False, fenwick_loglin=False, ffn_conv=0,
+                 tree_gate_init=0.0, sym_branch_scale=False,
+                 chunk_mode='none', chunk_ratio=4.5, d_byte=192,
+                 hmem_b_nb=16, hmem_b_p=16, ffn_b_dim=192, chunk_r_dim=128,
+                 codec_layers=1, codec_rule='gdelta_qkv',
+                 peri_cob_norm=False, byte_stem_dim=0):
         super().__init__()
         assert d == 4 * nb, f"d must equal 4*nb (got d={d}, nb={nb})"
         # STREAM / TREE-WIDTH ARMS (architecture review 2026-09-24; draft
@@ -818,18 +956,42 @@ class OperaSpinorFenwickTree(nn.Module):
         self.tie = tie
         self.dropout = dropout
 
-        self.word_emb = nn.Embedding(vocab_size, d_model, padding_idx=0)
+        assert chunk_mode in ('none', 'spacebyte', 'hnet')
+        self.chunk_mode = chunk_mode
+        self.chunk_ratio = float(chunk_ratio)
+        self.d_byte = int(d_byte)
+        self.hmem_b_nb = int(hmem_b_nb)
+        self.hmem_b_p = int(hmem_b_p)
+        self.ffn_b_dim = int(ffn_b_dim)
+        self.chunk_r_dim = int(chunk_r_dim)
+        assert int(codec_layers) >= 1 and codec_rule in ('gdelta', 'gdelta_qkv')
+        self.codec_layers = int(codec_layers)
+        self.codec_rule = codec_rule
+        self.peri_cob_norm_on = bool(peri_cob_norm)
+        self.byte_stem_dim = int(byte_stem_dim)
+        assert not self.peri_cob_norm_on or (block_mode == 'sheaf_seq' and peri_ln), \
+            "peri_cob_norm requires block_mode='sheaf_seq' and peri_ln=True"
+        assert self.byte_stem_dim >= 0 and (self.byte_stem_dim == 0 or chunk_mode == 'none'), \
+            "byte_stem_dim requires byte_stem_dim >= 0 and chunk_mode='none'"
+        if chunk_mode != 'none':
+            assert (resid_mode == 'add' and block_mode in ('clean_split', 'sheaf_seq')
+                    and head_mode == 'stream' and state_mult == 1
+                    and pe_mode == 'none' and fold_mode == 'left'
+                    and tree_mode == 'on')
+            assert float(chunk_ratio) > 1.0
+        emb_w = self.d_byte if chunk_mode != 'none' else d_model
+        self.word_emb = nn.Embedding(vocab_size, emb_w, padding_idx=0)
 
         if tie:
             # Tied head + THE INIT FIX. Tying a N(0,1) embedding straight
             # into the head gives initial logits of magnitude ~sqrt(d)
             # (v6.7 confound; v7.2 init PPL 3.9e42). A learned scalar
             # logit_scale init 1/sqrt(d) restores initial loss ~ ln(V).
-            self.head = nn.Linear(d_model, vocab_size, bias=False)
+            self.head = nn.Linear(emb_w, vocab_size, bias=False)
             self.head.weight = self.word_emb.weight
-            self.logit_scale = nn.Parameter(torch.tensor(d_model ** -0.5))
+            self.logit_scale = nn.Parameter(torch.tensor(emb_w ** -0.5))
         else:
-            self.head = nn.Linear(d_model, vocab_size)
+            self.head = nn.Linear(emb_w, vocab_size)
             self.logit_scale = None
 
         if fold_mode == 'scan' or tree_mode == 'off':
@@ -997,7 +1159,7 @@ class OperaSpinorFenwickTree(nn.Module):
             self.scan_gate = None
             self.scan_norm = None
 
-        assert ffn_type in ('gelu', 'swiglu')
+        assert ffn_type in ('gelu', 'swiglu', 'relu2')
         self.ffn_type = ffn_type
         self.ffn_mult = float(ffn_mult)
         self.ffn_dim = int(ffn_dim)
@@ -1010,6 +1172,14 @@ class OperaSpinorFenwickTree(nn.Module):
                 for _ in range(num_layers)
             ])
             self.ffn_in = self.ffn_out = None
+        elif ffn_type == 'relu2':
+            h_ffn = (self.ffn_dim if self.ffn_dim > 0
+                     else int(round(d_model * self.ffn_mult)))
+            self.cross_mlp = None
+            self.ffn_in = nn.ModuleList(
+                [nn.Linear(d_model, h_ffn, bias=False) for _ in range(num_layers)])
+            self.ffn_out = nn.ModuleList(
+                [nn.Linear(h_ffn, d_model, bias=False) for _ in range(num_layers)])
         else:
             h_ffn = (self.ffn_dim if self.ffn_dim > 0
                      else max(64, 64 * round(d_model * self.ffn_mult * (2.0 / 3.0) / 64)))
@@ -1068,7 +1238,7 @@ class OperaSpinorFenwickTree(nn.Module):
         #     forget gate on the holographic memory; GLA/Mamba).
         assert hmem_decay in ('none', 'fixed', 'gated', 'log_gated')
         assert hmem_decay == 'none' or hmem_nb > 0
-        assert hmem_decay != 'log_gated' or (hmem_nb > 0 and hmem_rule == 'gdelta')
+        assert hmem_decay != 'log_gated' or (hmem_nb > 0 and hmem_rule in ('gdelta', 'gdelta_qkv'))
         self.hmem_decay = hmem_decay
         # hmem_key_norm (EXPERIMENTAL): 'slot' = every slot's key is a unit
         # quaternion (a pure rotation; the incumbent). 'global' = the key is
@@ -1134,16 +1304,19 @@ class OperaSpinorFenwickTree(nn.Module):
         #     + (in yaad_huber) Pseudo-Huber clipping on chunk-parallel innovations.
         #   hmem_cms=((0, 64), (3, 32), (6, 32)): Nested Learning dyadic Fenwick
         #     multi-clock memory banks sharing the hmem_nb slots.
-        assert hmem_rule in ('hebbian', 'yaad_l2', 'yaad_huber', 'gdelta')
+        assert hmem_rule in ('hebbian', 'yaad_l2', 'yaad_huber', 'gdelta', 'gdelta_qkv')
         assert hmem_rule == 'hebbian' or hmem_nb > 0
         assert int(hmem_chunk) >= 1
         assert not (hmem_chain and hmem_rule != 'hebbian')
         assert not (hmem_rule in ('yaad_l2', 'yaad_huber') and hmem_conv > 0)
-        if hmem_rule == 'gdelta':
+        if hmem_rule in ('gdelta', 'gdelta_qkv'):
             assert int(hmem_delta_p) in (4, 8, 16, 32)
             assert float(hmem_delta_beta_max) > 0
             assert hmem_cms is None and not hmem_chain
-            assert int(hmem_rank) == 0 and hmem_q_mode in ('tied', 'gated_resid')
+            if hmem_rule == 'gdelta_qkv':
+                assert int(hmem_rank) == 0 and hmem_q_mode == 'tied'
+            else:
+                assert int(hmem_rank) == 0 and hmem_q_mode in ('tied', 'gated_resid', 'head_map')
         self.hmem_rule = hmem_rule
         self.hmem_chunk = int(hmem_chunk)
         self.hmem_delta_p = int(hmem_delta_p)
@@ -1173,9 +1346,12 @@ class OperaSpinorFenwickTree(nn.Module):
         self.hmem_key_src = hmem_key_src
         self.hmem_rank = int(hmem_rank)
         self.hmem_fg_rank = int(hmem_fg_rank)
-        assert block_mode in ('coupled', 'split', 'clean_split')
+        assert block_mode in ('coupled', 'split', 'clean_split', 'sheaf_seq')
         assert block_mode == 'coupled' or resid_mode == 'add'
-        assert block_mode != 'clean_split' or (resid_mode == 'add' and head_mode == 'stream')
+        assert block_mode not in ('clean_split', 'sheaf_seq') or (resid_mode == 'add' and head_mode == 'stream')
+        assert block_mode != 'sheaf_seq' or (
+            peri_ln and state_mult == 1 and tree_mode == 'on'
+            and fold_mode != 'scan' and hmem_nb > 0 and not hmem_tree_cond)
         self.hmem_tree_cond = bool(hmem_tree_cond)
         assert not self.hmem_tree_cond or (
             hmem_nb > 0 and hmem_in_norm and tree_mode == 'on' and fold_mode != 'scan')
@@ -1193,25 +1369,26 @@ class OperaSpinorFenwickTree(nn.Module):
         self.dense_stream = dense_stream
         self.peri_ln = bool(peri_ln)
         assert not self.peri_ln or (
-            block_mode == 'clean_split' and resid_mode == 'add'
+            block_mode in ('clean_split', 'sheaf_seq') and resid_mode == 'add'
             and head_mode == 'stream')
         self.hmem_v0_lerp = bool(hmem_v0_lerp)
         self.hmem_v0_rank = int(hmem_v0_rank)
         assert not self.hmem_v0_lerp or (
             num_layers >= 2 and not grad_checkpoint and hmem_nb > 0
-            and hmem_rule == 'gdelta' and self.hmem_v0_rank > 0
+            and hmem_rule in ('gdelta', 'gdelta_qkv') and self.hmem_v0_rank > 0
             and hmem_lattice is not True)
         if self.hmem_lattice or self.tree_lattice or self.dense_stream or self.hmem_v0_lerp:
             assert num_layers >= 2 and not grad_checkpoint
         if self.hmem_lattice:
-            assert (hmem_nb > 0 and hmem_rule == 'gdelta'
+            assert (hmem_nb > 0 and hmem_rule in ('gdelta', 'gdelta_qkv')
                     and self.hmem_cms is None and not hmem_chain)
         if self.tree_lattice:
             assert tree_mode == 'on' and fold_mode != 'scan' and state_mult == 1
         if self.dense_stream:
             assert resid_mode == 'add' and head_mode == 'stream'
-        assert hmem_q_mode in ('tied', 'resid', 'gated_resid')
+        assert hmem_q_mode in ('tied', 'resid', 'gated_resid', 'head_map')
         assert not hmem_in_norm or (hmem_nb > 0 and resid_mode == 'add' and state_mult == 1)
+        assert hmem_out_gate in (False, True, 'lora_sigmoid')
         assert not hmem_out_gate or hmem_nb > 0
         assert (
             hmem_q_mode == 'tied'
@@ -1219,17 +1396,41 @@ class OperaSpinorFenwickTree(nn.Module):
                 and self.hmem_cms is None and not hmem_chain
                 and self.hmem_rank == 0 and self.hmem_conv == 0
                 and hmem_key_src == 'current')
-            or (hmem_q_mode == 'gated_resid' and hmem_nb > 0
+            or (hmem_q_mode in ('gated_resid', 'head_map') and hmem_nb > 0
                 and hmem_rule == 'gdelta'))
         assert not trim_fusion_gate or (
             node_product == 'none' and fold_mode != 'scan'
-            and fold_gate == 'shared' and fold_gate_bias is None
+            and fold_gate_bias is None
             and level_cond_rank == 0)
         self.block_mode = block_mode
         self.hmem_in_norm = bool(hmem_in_norm)
-        self.hmem_out_gate = bool(hmem_out_gate)
+        self.hmem_out_gate = hmem_out_gate
         self.hmem_q_mode = hmem_q_mode
         self.trim_fusion_gate = bool(trim_fusion_gate)
+        self.hmem_kda_decay = bool(hmem_kda_decay)
+        self.hmem_kda_rank = int(hmem_kda_rank)
+        assert not self.hmem_kda_decay or (
+            hmem_nb > 0 and hmem_rule in ('gdelta', 'gdelta_qkv') and hmem_decay == 'gated'
+            and self.hmem_fg_rank == 0 and self.hmem_kda_rank > 0)
+        self.hmem_beta_init_bias = float(hmem_beta_init_bias)
+        self.hmem_og_rank = int(hmem_og_rank)
+        assert self.hmem_og_rank > 0
+        self.tree_gate_init = float(tree_gate_init)
+        self.sym_branch_scale = bool(sym_branch_scale)
+        self.hymba_sym_norm = bool(hymba_sym_norm)
+        assert not (self.sym_branch_scale and self.hymba_sym_norm)
+        assert not self.sym_branch_scale or (
+            self.peri_ln and hmem_nb > 0 and self.hmem_cms is None
+            and not self.hmem_head_norm)
+        assert not self.hymba_sym_norm or (
+            self.peri_ln and hmem_nb > 0 and self.hmem_cms is None
+            and not self.hmem_head_norm)
+        self.fenwick_loglin = bool(fenwick_loglin)
+        assert not self.fenwick_loglin or (
+            fold_mode == 'left' and tree_mode == 'on' and state_mult == 1)
+        self.ffn_conv = int(ffn_conv)
+        assert self.ffn_conv >= 0 and (
+            self.ffn_conv == 0 or block_mode in ('split', 'clean_split', 'sheaf_seq'))
         # stream_conv=K>0 (also in OperaDecoder; see selftest): a
         # causal depthwise convolution on the residual stream at the
         # START of every layer: x[t] += sum_{j<K} w[c,j] x[t-j]. Fixed
@@ -1810,7 +2011,7 @@ class OperaSpinorFenwickTree(nn.Module):
         if fold_gate == 'separate':
             self.fusion_gate_fold = nn.ModuleList()
             for fg in self.fusion_gate:
-                g = nn.Linear(2 * d, 3 * nb_gate)
+                g = nn.Linear(2 * d, (2 if self.trim_fusion_gate else 3) * nb_gate)
                 with torch.no_grad():
                     g.weight.copy_(fg.weight)
                     g.bias.copy_(fg.bias)
@@ -1884,9 +2085,10 @@ class OperaSpinorFenwickTree(nn.Module):
         # the incumbent's at the same seed. Names: '*_gate' and '*_gain'
         # route to AdamW; the three projections are ordinary matrices.
         if self.hmem_nb:
-            D = self.hmem_nb * (self.hmem_delta_p if self.hmem_rule == 'gdelta' else 4)
+            D = self.hmem_nb * (self.hmem_delta_p if self.hmem_rule in ('gdelta', 'gdelta_qkv') else 4)
             if self.hmem_rank > 0:
                 r = self.hmem_rank
+                self.hmem_q = None
                 self.hmem_k = self.hmem_v = self.hmem_o = None
                 self.hmem_k_down = nn.ModuleList(
                     [nn.Linear(d_model, r, bias=False) for _ in range(num_layers)])
@@ -1907,6 +2109,9 @@ class OperaSpinorFenwickTree(nn.Module):
                         for lin in ml:
                             nn.init.normal_(lin.weight, std=lin.in_features ** -0.5)
             else:
+                self.hmem_q = (nn.ModuleList(
+                    [nn.Linear(d_model, D, bias=False) for _ in range(num_layers)])
+                    if self.hmem_rule == 'gdelta_qkv' else None)
                 self.hmem_k = nn.ModuleList(
                     [nn.Linear(d_model, D, bias=False) for _ in range(num_layers)])
                 self.hmem_v = nn.ModuleList(
@@ -1916,7 +2121,7 @@ class OperaSpinorFenwickTree(nn.Module):
                 self.hmem_k_down = self.hmem_k_up = None
                 self.hmem_v_down = self.hmem_v_up = None
                 self.hmem_o_down = self.hmem_o_up = None
-            if self.hmem_rule != 'gdelta':
+            if self.hmem_rule not in ('gdelta', 'gdelta_qkv'):
                 self.hmem_write_gate = nn.ModuleList(
                     [nn.Linear(d_model, 1) for _ in range(num_layers)])
                 with torch.no_grad():
@@ -1929,9 +2134,12 @@ class OperaSpinorFenwickTree(nn.Module):
                     nn.ModuleList([nn.LayerNorm(4 * ns) for _, ns in self.hmem_cms])
                     for _ in range(num_layers)])
             elif self.hmem_head_norm:
-                P_dim = self.hmem_delta_p if self.hmem_rule == 'gdelta' else 4
+                P_dim = self.hmem_delta_p if self.hmem_rule in ('gdelta', 'gdelta_qkv') else 4
                 self.hmem_norm = nn.ModuleList(
                     [nn.RMSNorm(P_dim, eps=1e-6) for _ in range(num_layers)])
+            elif self.hymba_sym_norm:
+                self.hmem_norm = nn.ModuleList(
+                    [nn.RMSNorm(D, eps=1e-6) for _ in range(num_layers)])
             else:
                 self.hmem_norm = nn.ModuleList(
                     [nn.LayerNorm(D) for _ in range(num_layers)])
@@ -1944,7 +2152,15 @@ class OperaSpinorFenwickTree(nn.Module):
             # decay: deterministic init (no RNG): half-lives 8..4096 bytes
             # (or bank-local 8..512 / 4..256 / 2..128 ticks under hmem_cms).
             n = self.hmem_nb
-            if self.hmem_cms is not None:
+            if self.hmem_kda_decay:
+                hl_p = 8.0 * (512.0 ** (torch.arange(self.hmem_delta_p, dtype=torch.float32)
+                                         / max(self.hmem_delta_p - 1, 1)))
+                if self.hmem_decay == 'log_gated':
+                    logit = torch.log(math.log(2.0) / hl_p).repeat(n)
+                else:
+                    lam_p = 0.5 ** (1.0 / hl_p)
+                    logit = (torch.log(lam_p) - torch.log1p(-lam_p)).repeat(n)
+            elif self.hmem_cms is not None:
                 bank_logits = []
                 for lvl, ns in self.hmem_cms:
                     lo = max(2.0, 8.0 / (2.0 ** (lvl / 3.0)))
@@ -1967,14 +2183,15 @@ class OperaSpinorFenwickTree(nn.Module):
                 [nn.Parameter(logit.clone()) for _ in range(num_layers)])
                 if self.hmem_decay != 'none' else None)
             if self.hmem_decay in ('gated', 'log_gated'):
-                if self.hmem_fg_rank > 0:
-                    rf = self.hmem_fg_rank
+                if self.hmem_kda_decay or self.hmem_fg_rank > 0:
+                    rf = self.hmem_kda_rank if self.hmem_kda_decay else self.hmem_fg_rank
+                    fg_out = D if self.hmem_kda_decay else n
                     self.hmem_forget_gate = None
                     self.hmem_forget_gate_down = nn.ModuleList(
                         [nn.Linear(d_model, rf, bias=False)
                          for _ in range(num_layers)])
                     self.hmem_forget_gate_up = nn.ModuleList(
-                        [nn.Linear(rf, n, bias=False)
+                        [nn.Linear(rf, fg_out, bias=False)
                          for _ in range(num_layers)])
                     with torch.no_grad():
                         for lin in self.hmem_forget_gate_down:
@@ -1995,7 +2212,7 @@ class OperaSpinorFenwickTree(nn.Module):
         else:
             self.hmem_decay_logit = self.hmem_forget_gate = None
             self.hmem_forget_gate_down = self.hmem_forget_gate_up = None
-            self.hmem_k = self.hmem_v = self.hmem_o = None
+            self.hmem_q = self.hmem_k = self.hmem_v = self.hmem_o = None
             self.hmem_k_down = self.hmem_k_up = None
             self.hmem_v_down = self.hmem_v_up = None
             self.hmem_o_down = self.hmem_o_up = None
@@ -2003,7 +2220,9 @@ class OperaSpinorFenwickTree(nn.Module):
         # hmem_conv taps [C, K] per layer, zero-init (deterministic, no RNG),
         # created after everything else; C = the raw projection's channels.
         if self.hmem_conv:
-            if self.hmem_rule == 'gdelta':
+            if self.hmem_rule == 'gdelta_qkv':
+                C = 3 * self.hmem_nb * self.hmem_delta_p
+            elif self.hmem_rule == 'gdelta':
                 C = 2 * self.hmem_nb * self.hmem_delta_p
             else:
                 C = 8 * self.hmem_nb + 1 + (self.hmem_nb if self.hmem_decay == 'gated' else 0)
@@ -2071,29 +2290,47 @@ class OperaSpinorFenwickTree(nn.Module):
                         wg.bias.fill_(2.0)
         else:
             self.hmem_cms_write_gate = None
-        if self.block_mode in ('split', 'clean_split'):
+        if self.block_mode in ('split', 'clean_split', 'sheaf_seq'):
             self.mix_out = nn.ModuleList(
                 [nn.Linear(d_model, d_model, bias=False) for _ in range(num_layers)])
             self.ffn_norm = nn.ModuleList(
                 [nn.LayerNorm(d_model) for _ in range(num_layers)])
             if resid_init_scale is not None:
-                sc = ((2.0 * num_layers) ** -0.5 if resid_init_scale == 'auto'
+                n_res = 3.0 if self.block_mode == 'sheaf_seq' else 2.0
+                sc = ((n_res * num_layers) ** -0.5 if resid_init_scale == 'auto'
                       else float(resid_init_scale))
                 with torch.no_grad():
                     for mo in self.mix_out:
                         mo.weight.mul_(sc)
         else:
             self.mix_out = self.ffn_norm = None
-        if self.hmem_out_gate:
-            D_og = self.hmem_nb * (self.hmem_delta_p if self.hmem_rule == 'gdelta' else 4)
+        if self.hmem_out_gate is True:
+            D_og = self.hmem_nb * (self.hmem_delta_p if self.hmem_rule in ('gdelta', 'gdelta_qkv') else 4)
             self.hmem_og = nn.ModuleList(
                 [nn.Linear(d_model, D_og, bias=True)
                  for _ in range(num_layers)])
             with torch.no_grad():
                 for og in self.hmem_og:
                     og.bias.fill_(1.0)
+            self.hmem_og_gate_down = self.hmem_og_gate_up = None
+        elif self.hmem_out_gate == 'lora_sigmoid':
+            D_og = self.hmem_nb * (self.hmem_delta_p if self.hmem_rule in ('gdelta', 'gdelta_qkv') else 4)
+            self.hmem_og = None
+            self.hmem_og_gate_down = nn.ModuleList(
+                [nn.Linear(d_model, self.hmem_og_rank, bias=False)
+                 for _ in range(num_layers)])
+            self.hmem_og_gate_up = nn.ModuleList(
+                [nn.Linear(self.hmem_og_rank, D_og, bias=True)
+                 for _ in range(num_layers)])
+            with torch.no_grad():
+                for gd in self.hmem_og_gate_down:
+                    nn.init.normal_(gd.weight, std=d_model ** -0.5)
+                for gu in self.hmem_og_gate_up:
+                    gu.weight.zero_()
+                    gu.bias.zero_()
         else:
             self.hmem_og = None
+            self.hmem_og_gate_down = self.hmem_og_gate_up = None
         if self.hmem_q_mode == 'resid':
             self.hmem_q_delta = nn.ModuleList(
                 [nn.Linear(d_model, 4 * self.hmem_nb, bias=False)
@@ -2103,14 +2340,14 @@ class OperaSpinorFenwickTree(nn.Module):
                     nn.init.zeros_(qd.weight)
         else:
             self.hmem_q_delta = None
-        if self.hmem_rule == 'gdelta':
+        if self.hmem_rule in ('gdelta', 'gdelta_qkv'):
             self.hmem_beta_gate = nn.ModuleList(
                 [nn.Linear(d_model, self.hmem_nb, bias=True)
                  for _ in range(num_layers)])
             with torch.no_grad():
                 for bg in self.hmem_beta_gate:
                     nn.init.zeros_(bg.weight)
-                    nn.init.zeros_(bg.bias)
+                    nn.init.constant_(bg.bias, self.hmem_beta_init_bias)
         else:
             self.hmem_beta_gate = None
         if self.hmem_q_mode == 'gated_resid':
@@ -2121,8 +2358,18 @@ class OperaSpinorFenwickTree(nn.Module):
             self.hmem_q_gain = nn.ParameterList(
                 [nn.Parameter(torch.zeros(self.hmem_nb))
                  for _ in range(num_layers)])
+            self.hmem_q_head = None
+        elif self.hmem_q_mode == 'head_map':
+            H_q, P_q = self.hmem_nb, self.hmem_delta_p
+            self.hmem_q_head = nn.ParameterList(
+                [nn.Parameter(torch.randn(H_q, P_q, P_q) * (P_q ** -0.5))
+                 for _ in range(num_layers)])
+            self.hmem_q_gain = nn.ParameterList(
+                [nn.Parameter(torch.zeros(H_q))
+                 for _ in range(num_layers)])
+            self.hmem_q_proj = None
         else:
-            self.hmem_q_proj = self.hmem_q_gain = None
+            self.hmem_q_proj = self.hmem_q_head = self.hmem_q_gain = None
         if self.hmem_nb and self.hmem_decay == 'log_gated':
             b_dt = math.log(math.e - 1.0)
             self.hmem_dt_bias = nn.ParameterList(
@@ -2134,7 +2381,8 @@ class OperaSpinorFenwickTree(nn.Module):
             self.hmem_tree_norm = nn.ModuleList(
                 [nn.RMSNorm(d_model, eps=1e-6) for _ in range(num_layers)])
             self.hmem_tree_gate = nn.ParameterList(
-                [nn.Parameter(torch.zeros(d_model)) for _ in range(num_layers)])
+                [nn.Parameter(torch.full((d_model,), self.tree_gate_init))
+                 for _ in range(num_layers)])
         else:
             self.hmem_tree_norm = self.hmem_tree_gate = None
         if self.fenwick_attn_heads > 0:
@@ -2191,7 +2439,8 @@ class OperaSpinorFenwickTree(nn.Module):
         else:
             self.dense_alpha = None
         if self.peri_ln:
-            sc_p = (2.0 * num_layers) ** -0.5
+            n_res = 3.0 if self.block_mode == 'sheaf_seq' else 2.0
+            sc_p = (n_res * num_layers) ** -0.5
             self.peri_tree_norm = nn.ModuleList(
                 [nn.RMSNorm(d_model, eps=1e-6) for _ in range(num_layers)])
             self.peri_mix_norm = nn.ModuleList(
@@ -2199,11 +2448,27 @@ class OperaSpinorFenwickTree(nn.Module):
             self.peri_ffn_norm = nn.ModuleList(
                 [nn.RMSNorm(d_model, eps=1e-6) for _ in range(num_layers)])
             with torch.no_grad():
+                if self.block_mode == 'sheaf_seq':
+                    for tn in self.peri_tree_norm:
+                        tn.weight.fill_(sc_p)
                 for mn, fn in zip(self.peri_mix_norm, self.peri_ffn_norm):
                     mn.weight.fill_(sc_p)
                     fn.weight.fill_(sc_p)
         else:
             self.peri_tree_norm = self.peri_mix_norm = self.peri_ffn_norm = None
+        if self.block_mode == 'sheaf_seq':
+            self.sheaf_cob = nn.ModuleList(
+                [nn.Linear(d_model, d_model, bias=False) for _ in range(num_layers)])
+            self.hmem_frame_norm = nn.ModuleList(
+                [nn.RMSNorm(d_model, eps=1e-6) for _ in range(num_layers)])
+            if resid_init_scale is not None:
+                sc_s = ((3.0 * num_layers) ** -0.5 if resid_init_scale == 'auto'
+                        else float(resid_init_scale))
+                with torch.no_grad():
+                    for sc_m in self.sheaf_cob:
+                        sc_m.weight.mul_(sc_s)
+        else:
+            self.sheaf_cob = self.hmem_frame_norm = None
         if self.hmem_v0_lerp:
             rv = self.hmem_v0_rank
             self.hmem_v0_gate_down = nn.ModuleList(
@@ -2218,6 +2483,131 @@ class OperaSpinorFenwickTree(nn.Module):
                     gu.bias.zero_()
         else:
             self.hmem_v0_gate_down = self.hmem_v0_gate_up = None
+        if self.sym_branch_scale:
+            self.peri_mem_norm = nn.ModuleList(
+                [nn.RMSNorm(d_model, eps=1e-6) for _ in range(num_layers)])
+            self.tree_branch_gain = nn.ParameterList(
+                [nn.Parameter(torch.ones(d_model)) for _ in range(num_layers)])
+        elif self.hymba_sym_norm:
+            self.peri_mem_norm = nn.ModuleList(
+                [nn.RMSNorm(d_model, eps=1e-5) for _ in range(num_layers)])
+            self.tree_branch_gain = None
+        else:
+            self.peri_mem_norm = None
+            self.tree_branch_gain = None
+        if self.fenwick_loglin:
+            self.fll_level_gate = nn.ModuleList(
+                [nn.Linear(d, 16, bias=True) for _ in range(num_layers)])
+            with torch.no_grad():
+                for fg in self.fll_level_gate:
+                    fg.weight.zero_()
+                    fg.bias.zero_()
+            self.fll_out_gain = nn.ParameterList(
+                [nn.Parameter(torch.full((d,), 0.5)) for _ in range(num_layers)])
+        else:
+            self.fll_level_gate = self.fll_out_gain = None
+        self.ffn_conv_w = (nn.ParameterList(
+            [nn.Parameter(torch.zeros(d_model, self.ffn_conv))
+             for _ in range(num_layers)]) if self.ffn_conv else None)
+        self._last_ratio_loss = None
+        self._last_chunk_stats = None
+        if self.chunk_mode != 'none':
+            psc = (4.0 * self.codec_layers) ** -0.5
+            if self.codec_layers == 1:
+                self.b_enc = ByteCodecBlock(
+                    self.d_byte, self.hmem_b_nb, self.hmem_b_p, self.ffn_b_dim,
+                    use_metal=self.use_metal, codec_rule=self.codec_rule,
+                    peri_scale=psc)
+                self.b_dec = ByteCodecBlock(
+                    self.d_byte, self.hmem_b_nb, self.hmem_b_p, self.ffn_b_dim,
+                    use_metal=self.use_metal, codec_rule=self.codec_rule,
+                    peri_scale=psc)
+                self.b_enc_layers = self.b_dec_layers = None
+            else:
+                self.b_enc = self.b_dec = None
+                self.b_enc_layers = nn.ModuleList([
+                    ByteCodecBlock(
+                        self.d_byte, self.hmem_b_nb, self.hmem_b_p, self.ffn_b_dim,
+                        use_metal=self.use_metal, codec_rule=self.codec_rule,
+                        peri_scale=psc)
+                    for _ in range(self.codec_layers)])
+                self.b_dec_layers = nn.ModuleList([
+                    ByteCodecBlock(
+                        self.d_byte, self.hmem_b_nb, self.hmem_b_p, self.ffn_b_dim,
+                        use_metal=self.use_metal, codec_rule=self.codec_rule,
+                        peri_scale=psc)
+                    for _ in range(self.codec_layers)])
+            self.b_final_norm = nn.RMSNorm(self.d_byte, eps=1e-6)
+            self.chunk_up_norm = nn.RMSNorm(self.d_byte, eps=1e-6)
+            self.chunk_up = nn.Linear(self.d_byte, d_model, bias=False)
+            self.chunk_down = nn.Linear(d_model, self.d_byte, bias=False)
+            with torch.no_grad():
+                self.chunk_down.weight.mul_((2.0 * num_layers) ** -0.5)
+            if self.chunk_mode == 'hnet':
+                self.chunk_norm = nn.RMSNorm(self.d_byte, eps=1e-6)
+                self.chunk_rq = nn.Linear(self.d_byte, self.chunk_r_dim, bias=False)
+                self.chunk_rk = nn.Linear(self.d_byte, self.chunk_r_dim, bias=False)
+                self.register_buffer('_spacelike_lut', None, persistent=False)
+            else:
+                self.chunk_norm = self.chunk_rq = self.chunk_rk = None
+                lut = torch.zeros(vocab_size, dtype=torch.bool)
+                if vocab_size > 1:
+                    lut[1:min(3, vocab_size)] = True
+                for b in range(min(256, max(0, vocab_size - 3))):
+                    is_word_byte = (48 <= b <= 57) or (65 <= b <= 90) or (97 <= b <= 122) or (128 <= b <= 191)
+                    lut[b + 3] = not is_word_byte
+                self.register_buffer('_spacelike_lut', lut, persistent=False)
+        else:
+            self.b_enc = self.b_dec = self.b_final_norm = None
+            self.b_enc_layers = self.b_dec_layers = None
+            self.chunk_up_norm = self.chunk_up = self.chunk_down = None
+            self.chunk_norm = self.chunk_rq = self.chunk_rk = None
+            self.register_buffer('_spacelike_lut', None, persistent=False)
+        if self.peri_cob_norm_on:
+            sc_cb = (6.0 * num_layers) ** -0.5
+            self.peri_cob_norm = nn.ModuleList(
+                [nn.RMSNorm(d_model, eps=1e-6) for _ in range(num_layers)])
+            with torch.no_grad():
+                for tn, cn in zip(self.peri_tree_norm, self.peri_cob_norm):
+                    tn.weight.fill_(sc_cb)
+                    cn.weight.fill_(sc_cb)
+        else:
+            self.peri_cob_norm = None
+        if self.byte_stem_dim > 0:
+            ds = self.byte_stem_dim
+            sc_st = ((3.0 if self.block_mode == 'sheaf_seq' else 2.0) * num_layers) ** -0.5
+            self.byte_stem_norm = nn.RMSNorm(d_model, eps=1e-6)
+            self.byte_stem_in = nn.Linear(d_model, 2 * ds, bias=False)
+            self.byte_stem_out = nn.Linear(ds, d_model, bias=False)
+            self.peri_stem_norm = nn.RMSNorm(d_model, eps=1e-6)
+            cu = torch.zeros(ds, 3)
+            cv = torch.zeros(ds, 5)
+            with torch.no_grad():
+                cu[:, 1:].normal_(0.0, 0.25)
+                cv[:, 1:].normal_(0.0, 0.20)
+                if resid_init_scale is not None:
+                    sc_bo = (sc_st if resid_init_scale == 'auto' else float(resid_init_scale))
+                    self.byte_stem_out.weight.mul_(sc_bo)
+                self.peri_stem_norm.weight.fill_(sc_st)
+            self.byte_stem_conv_u = nn.Parameter(cu)
+            self.byte_stem_conv_v = nn.Parameter(cv)
+        else:
+            self.byte_stem_norm = self.byte_stem_in = self.byte_stem_out = None
+            self.peri_stem_norm = self.byte_stem_conv_u = self.byte_stem_conv_v = None
+
+    def _run_b_enc(self, x):
+        if self.b_enc is not None:
+            return self.b_enc(x)
+        for blk in self.b_enc_layers:
+            x = blk(x)
+        return x
+
+    def _run_b_dec(self, x):
+        if self.b_dec is not None:
+            return self.b_dec(x)
+        for blk in self.b_dec_layers:
+            x = blk(x)
+        return x
 
     def apply_head(self, h):
         logits = self.head(h)
@@ -2668,6 +3058,9 @@ class OperaSpinorFenwickTree(nn.Module):
 
     def _apply_ffn(self, x, layer_idx):
         if self.ffn_in is not None:
+            if self.ffn_type == 'relu2':
+                return self.ffn_out[layer_idx](
+                    F.relu(self.ffn_in[layer_idx](x)).square())
             u, v = self.ffn_in[layer_idx](x).chunk(2, dim=-1)
             return self.ffn_out[layer_idx](F.silu(u) * v)
         return self.cross_mlp[layer_idx](x)
@@ -2680,21 +3073,55 @@ class OperaSpinorFenwickTree(nn.Module):
             r = self.hmem_norm[layer_idx](r.reshape(*r.shape[:-2], -1))
         if self.hmem_og is not None:
             r = r * F.silu(self.hmem_og[layer_idx](x_gate).float())
+        elif self.hmem_og_gate_up is not None:
+            r = r * (2.0 * torch.sigmoid(
+                self.hmem_og_gate_up[layer_idx](
+                    self.hmem_og_gate_down[layer_idx](x_gate)).float()))
         if self.hmem_rank > 0:
             out = self.hmem_o_up[layer_idx](
                 self.hmem_o_down[layer_idx](r.to(dtype)))
         else:
             out = self.hmem_o[layer_idx](r.to(dtype))
+        if self.peri_mem_norm is not None:
+            out = self.peri_mem_norm[layer_idx](out)
         return (self.hmem_gain[layer_idx] * out).to(dtype)
 
     def _hmem_read_gdelta(self, x, layer_idx, x_key=None, lat_state=None):
         """Small-block selective-erase Gated Delta-Rule associative memory."""
-        from .hmem_kernel import causal_dwconv, gdelta_core, gdelta_qk_core
+        from .hmem_kernel import causal_dwconv, gdelta_core, gdelta_qk_core, gdelta_qkv_core
         H, P = self.hmem_nb, self.hmem_delta_p
         D = H * P
         xk = x if x_key is None else x_key
         kr = self.hmem_k[layer_idx](xk)
         vr = self.hmem_v[layer_idx](x)
+        if self.hmem_rule == 'gdelta_qkv':
+            qr = self.hmem_q[layer_idx](x)
+            if self.hmem_conv:
+                yc = causal_dwconv(torch.cat([qr, kr, vr], dim=-1),
+                                   self.hmem_conv_w[layer_idx])
+                qr, kr, vr = yc[..., :D], yc[..., D:2 * D], yc[..., 2 * D:]
+            q = F.normalize(F.silu(qr.float()).reshape(*x.shape[:-1], H, P), dim=-1)
+            k = F.normalize(F.silu(kr.float()).reshape(*x.shape[:-1], H, P), dim=-1)
+            v = vr.float().reshape(*x.shape[:-1], H, P)
+            if self.hmem_v0_lerp and lat_state is not None:
+                if layer_idx == 0:
+                    lat_state['v0'] = v
+                else:
+                    g_v0 = torch.sigmoid(self.hmem_v0_gate_up[layer_idx - 1](
+                        self.hmem_v0_gate_down[layer_idx - 1](x)).float())
+                    v = v + g_v0.unsqueeze(-1) * (lat_state['v0'] - v)
+            if self.hmem_decay != 'none':
+                a = self._hmem_lambda(x, layer_idx).float()
+                if self.hmem_kda_decay:
+                    a = a.reshape(*x.shape[:-1], H, P)
+                elif a.dim() == 1:
+                    a = a.expand(*x.shape[:-1], H)
+            else:
+                a = k.new_ones(*x.shape[:-1], H)
+            bt = (self.hmem_delta_beta_max
+                  * torch.sigmoid(self.hmem_beta_gate[layer_idx](x).float()))
+            r = gdelta_qkv_core(k, q, v, a, bt)
+            return self._hmem_out(r, layer_idx, x.dtype, x_gate=x)
         if self.hmem_conv:
             yc = causal_dwconv(torch.cat([kr, vr], dim=-1),
                                self.hmem_conv_w[layer_idx])
@@ -2718,7 +3145,9 @@ class OperaSpinorFenwickTree(nn.Module):
         k = F.normalize(kr_f, dim=-1)
         if self.hmem_decay != 'none':
             a = self._hmem_lambda(x, layer_idx).float()
-            if a.dim() == 1:
+            if self.hmem_kda_decay:
+                a = a.reshape(*x.shape[:-1], H, P)
+            elif a.dim() == 1:
                 a = a.expand(*x.shape[:-1], H)
         else:
             a = k.new_ones(*x.shape[:-1], H)
@@ -2726,6 +3155,12 @@ class OperaSpinorFenwickTree(nn.Module):
               * torch.sigmoid(self.hmem_beta_gate[layer_idx](x).float()))
         if self.hmem_q_proj is not None:
             qd = self.hmem_q_proj[layer_idx](x).float().reshape(*x.shape[:-1], H, P)
+            qr = kr_f + self.hmem_q_gain[layer_idx].float()[..., None] * qd
+            q = F.normalize(qr, dim=-1)
+            r = gdelta_qk_core(k, q, v, a, bt)
+        elif self.hmem_q_head is not None:
+            qd = torch.einsum('...hp,hpq->...hq', kr_f,
+                              self.hmem_q_head[layer_idx].float())
             qr = kr_f + self.hmem_q_gain[layer_idx].float()[..., None] * qd
             q = F.normalize(qr, dim=-1)
             r = gdelta_qk_core(k, q, v, a, bt)
@@ -2750,7 +3185,7 @@ class OperaSpinorFenwickTree(nn.Module):
         """Quaternion holographic memory over the whole sequence, causal.
         x: [B, T, d_model]. M_t = sum_{i<=t} w_i key_{i-1} (x) value_i;
         read r_t = conj(key_t) (x) M_t. fp32 inside (running sums)."""
-        if self.hmem_rule == 'gdelta':
+        if self.hmem_rule in ('gdelta', 'gdelta_qkv'):
             return self._hmem_read_gdelta(x, layer_idx, x_key=x_key, lat_state=lat_state)
         if self.hmem_rule in ('yaad_l2', 'yaad_huber'):
             return self._hmem_read_yaad(x, layer_idx, x_key=x_key)
@@ -3258,6 +3693,16 @@ class OperaSpinorFenwickTree(nn.Module):
         ctx = torch.einsum('bths,btshd->bthd', w, v).reshape(B, T, d)
         return (self.fa_gain[layer_idx] * self.fa_out[layer_idx](ctx)).to(gathered.dtype)
 
+    def _fenwick_loglin_readout(self, x_query, gathered, lvl, count, layer_idx):
+        B, T, S, d = gathered.shape
+        lam_all = F.softplus(self.fll_level_gate[layer_idx](x_query).float())
+        lam = lam_all.gather(2, lvl.clamp(max=15).unsqueeze(0).expand(B, -1, -1))
+        valid = (torch.arange(S, device=gathered.device)[None, :] < count[:, None]).float()
+        w = lam * valid.unsqueeze(0)
+        w = w / w.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+        ctx = torch.einsum('bts,btsd->btd', w, gathered.float()).to(gathered.dtype)
+        return self.fll_out_gain[layer_idx].to(gathered.dtype) * ctx
+
     def prefix_states(self, levels, T, layer_idx, R_L, R_R, R_O, x_query=None):
         B = levels[0].shape[0]
         d = self.d
@@ -3654,6 +4099,9 @@ class OperaSpinorFenwickTree(nn.Module):
             if self.fenwick_attn_heads > 0:
                 out = out + self._fenwick_ancestor_attn(
                     x_query, gathered, lvl, count, layer_idx)
+            if self.fenwick_loglin:
+                out = out + self._fenwick_loglin_readout(
+                    x_query, gathered, lvl, count, layer_idx)
             return out
 
         if self.fold_mode == 'left':
@@ -3752,6 +4200,9 @@ class OperaSpinorFenwickTree(nn.Module):
                                                      layer_idx)
             if self.fenwick_attn_heads > 0:
                 acc = acc + self._fenwick_ancestor_attn(
+                    x_query, gathered, lvl, count, layer_idx)
+            if self.fenwick_loglin:
+                acc = acc + self._fenwick_loglin_readout(
                     x_query, gathered, lvl, count, layer_idx)
             return self._join_right(acc, gathered, count, max_blocks,
                                     layer_idx, R_L, R_R, R_O)
@@ -4295,6 +4746,21 @@ class OperaSpinorFenwickTree(nn.Module):
                 prefix = prefix + self._delta_memory(x, prefix, layer_idx)
             if self.tree_out is not None:
                 prefix = self.tree_out[layer_idx](prefix)
+            if self.block_mode == 'sheaf_seq':
+                prev_prefix = torch.cat(
+                    [torch.zeros_like(prefix[:, :1]), prefix[:, :-1]], dim=1)
+                if self.peri_cob_norm is not None:
+                    frame_u = (self.peri_tree_norm[layer_idx](self.mix_out[layer_idx](prefix))
+                               + self.peri_cob_norm[layer_idx](self.sheaf_cob[layer_idx](x - prev_prefix)))
+                else:
+                    frame_u = self.peri_tree_norm[layer_idx](
+                        self.mix_out[layer_idx](prefix)
+                        + self.sheaf_cob[layer_idx](x - prev_prefix))
+                x_frame = current + frame_u
+                u_mem = self.hmem_frame_norm[layer_idx](x_frame)
+                mem_out = self._hmem_read(u_mem, layer_idx, lat_state=lat_state)
+                mem_u = self.peri_mix_norm[layer_idx](mem_out)
+                return (frame_u, mem_u), levels, locks, energies
             x_hmem = x if self.hmem_in_norm else current
             if self.hmem_tree_cond:
                 x_hmem = x_hmem + (
@@ -4314,6 +4780,8 @@ class OperaSpinorFenwickTree(nn.Module):
                 out_mix = self.mix_out[layer_idx](prefix)
                 if self.peri_ln:
                     out_mix = self.peri_tree_norm[layer_idx](out_mix)
+                if self.tree_branch_gain is not None:
+                    out_mix = self.tree_branch_gain[layer_idx].to(out_mix.dtype) * out_mix
                 if mem_out is not None:
                     out_mix = out_mix + mem_out
                 if self.ctx_trace_g is not None:
@@ -4327,7 +4795,60 @@ class OperaSpinorFenwickTree(nn.Module):
                 prefix = prefix + self._ctx_trace(current, layer_idx)
             return prefix, levels, locks, energies
 
-        current = states
+        if self.chunk_mode != 'none':
+            x_enc = self._run_b_enc(states)
+            pos = torch.arange(T, device=device)[None, :]
+            valid = pos < lengths[:, None]
+            if self.chunk_mode == 'spacebyte':
+                b_t = self._spacelike_lut[token_ids] & valid
+                b_t[:, 0] = True
+                p_t = b_t.float()
+                self._last_ratio_loss = None
+            else:
+                hr = self.chunk_norm(x_enc)
+                rq = F.normalize(self.chunk_rq(hr).float(), dim=-1, eps=1e-6)
+                rk = F.normalize(self.chunk_rk(hr).float(), dim=-1, eps=1e-6)
+                if T > 1:
+                    cos_t = (rq[:, 1:] * rk[:, :-1]).sum(dim=-1).clamp(-1.0, 1.0)
+                    p_t = torch.cat([rq.new_ones(B, 1), 0.5 * (1.0 - cos_t)], dim=1)
+                else:
+                    p_t = rq.new_ones(B, 1)
+                b_t = (p_t >= 0.5) & valid
+                b_t[:, 0] = True
+                valid_rest = valid[:, 1:]
+                if valid_rest.any() and self.training:
+                    F_frac = b_t[:, 1:][valid_rest].float().mean().detach()
+                    G_prob = p_t[:, 1:][valid_rest].mean()
+                    N_r = float(self.chunk_ratio)
+                    self._last_ratio_loss = (N_r / (N_r - 1.0)) * (
+                        (N_r - 1.0) * F_frac * G_prob
+                        + (1.0 - F_frac) * (1.0 - G_prob))
+                else:
+                    self._last_ratio_loss = None
+            with torch.no_grad():
+                vf = b_t[valid].float().mean().item() if valid.any() else 1.0
+                M_max = max(1, int(b_t.long().sum(dim=1).max().item()))
+                self._last_chunk_stats = {
+                    'F': vf, 'ratio': 1.0 / max(vf, 1e-6), 'M_max': M_max}
+            chunk_idx = (b_t.long().cumsum(dim=1) - 1).clamp(min=0)
+            u_byte = x_enc.new_zeros(B, M_max, self.d_byte)
+            u_byte.scatter_add_(
+                1, chunk_idx.unsqueeze(-1).expand(B, T, self.d_byte),
+                x_enc * b_t.to(x_enc.dtype).unsqueeze(-1))
+            current = self.chunk_up(self.chunk_up_norm(u_byte))
+            T_main = M_max
+        else:
+            self._last_ratio_loss = None
+            self._last_chunk_stats = None
+            if self.byte_stem_dim > 0:
+                from .hmem_kernel import causal_dwconv
+                es = self.byte_stem_norm(states)
+                u_s, v_s = self.byte_stem_in(es).chunk(2, dim=-1)
+                u_s = causal_dwconv(u_s, self.byte_stem_conv_u)
+                v_s = causal_dwconv(v_s, self.byte_stem_conv_v)
+                states = states + self.peri_stem_norm(self.byte_stem_out(F.silu(u_s) * v_s))
+            current = states
+            T_main = T
         lat_state = {} if (self.hmem_lattice or self.hmem_v0_lerp) else None
         prev_tree_levels = None
         stream_hist = [current] if self.dense_stream else None
@@ -4345,12 +4866,12 @@ class OperaSpinorFenwickTree(nn.Module):
                 assert not (return_tree or return_levels or return_energy), \
                     "--checkpoint layer is incompatible with tree/level/energy outputs"
                 prefix = checkpoint(
-                    lambda c, li=layer_idx: _layer_body(c, li, T)[0],
+                    lambda c, li=layer_idx: _layer_body(c, li, T_main)[0],
                     current, use_reentrant=False)
                 levels = locks = energies = None
             else:
                 prefix, levels, locks, energies = _layer_body(
-                    current, layer_idx, T,
+                    current, layer_idx, T_main,
                     prev_levels=prev_tree_levels, lat_state=lat_state)
             if self.tree_lattice:
                 prev_tree_levels = levels
@@ -4378,7 +4899,11 @@ class OperaSpinorFenwickTree(nn.Module):
                 if self.dropout > 0:
                     mix = F.dropout(mix, p=self.dropout, training=self.training)
                 current = current + mix
-                mixed = self._apply_ffn(self.ffn_norm[layer_idx](current), layer_idx)
+                u_ffn = self.ffn_norm[layer_idx](current)
+                if self.ffn_conv_w is not None:
+                    from .hmem_kernel import causal_dwconv
+                    u_ffn = causal_dwconv(u_ffn, self.ffn_conv_w[layer_idx])
+                mixed = self._apply_ffn(u_ffn, layer_idx)
                 if self.dropout > 0:
                     mixed = F.dropout(mixed, p=self.dropout, training=self.training)
                 current = current + mixed
@@ -4388,9 +4913,28 @@ class OperaSpinorFenwickTree(nn.Module):
                 if self.dropout > 0:
                     prefix = F.dropout(prefix, p=self.dropout, training=self.training)
                 current = current + prefix
-                mixed = self._apply_ffn(self.ffn_norm[layer_idx](current), layer_idx)
+                u_ffn = self.ffn_norm[layer_idx](current)
+                if self.ffn_conv_w is not None:
+                    from .hmem_kernel import causal_dwconv
+                    u_ffn = causal_dwconv(u_ffn, self.ffn_conv_w[layer_idx])
+                mixed = self._apply_ffn(u_ffn, layer_idx)
                 if self.peri_ln:
                     mixed = self.peri_ffn_norm[layer_idx](mixed)
+                if self.dropout > 0:
+                    mixed = F.dropout(mixed, p=self.dropout, training=self.training)
+                current = current + mixed
+            elif self.block_mode == 'sheaf_seq':
+                frame_u, mem_u = prefix
+                if self.dropout > 0:
+                    frame_u = F.dropout(frame_u, p=self.dropout, training=self.training)
+                    mem_u = F.dropout(mem_u, p=self.dropout, training=self.training)
+                current = (current + frame_u) + mem_u
+                u_ffn = self.ffn_norm[layer_idx](current)
+                if self.ffn_conv_w is not None:
+                    from .hmem_kernel import causal_dwconv
+                    u_ffn = causal_dwconv(u_ffn, self.ffn_conv_w[layer_idx])
+                mixed = self._apply_ffn(u_ffn, layer_idx)
+                mixed = self.peri_ffn_norm[layer_idx](mixed)
                 if self.dropout > 0:
                     mixed = F.dropout(mixed, p=self.dropout, training=self.training)
                 current = current + mixed
@@ -4413,6 +4957,25 @@ class OperaSpinorFenwickTree(nn.Module):
             per_layer_prefix.append(
                 self.stream_norm[layer_idx](current)
                 if self.head_mode == 'stream' else prefix)
+
+        if self.chunk_mode != 'none':
+            z_main = per_layer_prefix[-1]
+            if self.chunk_mode == 'hnet':
+                P_chunk = p_t.new_zeros(B, T_main)
+                P_chunk.scatter_add_(1, chunk_idx, p_t * b_t.float())
+                p_c = P_chunk.unsqueeze(-1)
+                z_bar = _decay_scan(1.0 - p_c, p_c * z_main.float()).to(x_enc.dtype)
+            else:
+                z_bar = z_main
+            z_tilde = torch.gather(z_bar, 1, chunk_idx.unsqueeze(-1).expand(B, T, d))
+            if self.chunk_mode == 'hnet':
+                bf = b_t.float()
+                c_t = bf * p_t + (1.0 - bf) * (1.0 - p_t)
+                ste_c = (c_t + (1.0 - c_t).detach()).to(z_tilde.dtype).unsqueeze(-1)
+                z_tilde = ste_c * z_tilde
+            y_b = x_enc + self.chunk_down(z_tilde)
+            h_dec = self.b_final_norm(self._run_b_dec(y_b))
+            per_layer_prefix = [h_dec] * self.num_layers
 
         if head_last_only:
             # OPT: eval/probe only read [-1]; skip aux-layer head GEMMs.

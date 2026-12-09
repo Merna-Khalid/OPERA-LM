@@ -46,7 +46,31 @@
 
 ---
 
-## 3. Detailed Pre-Registrations
+## 3. Stages 4–5 & `OPERA-v10` Chinchilla `9k` Breakthrough (2026-12-07 – 2026-12-08)
+
+| Stage | Arm | Params | Regime (`T=1024, b=8`) | ID BPB | `1–1024` OOD | `2049–4096` OOD (`4k/1k`) | `RMT PR` |
+| :--- | :--- | :---: | :--- | :---: | :---: | :---: | :---: |
+| Stage 4a | `s4_mtp4_swa_p16` | `5,696,523` | SimpleWiki `3k` (padded) | **`1.6044`** | `1.9196` | **`1.6897`** (`0.880×`) | `63.6 / 320` |
+| Stage 5a | `s5_qkv_ctrl_p16` / `s5_hopera_*` | `5.66–5.69M` | SimpleWiki `3k` (falsified) | `1.7062–1.8982` | `2.6289–2.8122` | `2.5715–2.7805` | — |
+| Screen (`3k`) | `tf_rope_5m_muon_pool` | `5,523,715` | Packed pool `3k` | `1.7491` | `1.1234` | `1.2663` (`1.127×`) | — |
+| Screen (`3k`) | `gd_p8_h200_pool` | `5,690,087` | Packed pool `3k` | `1.5879` | `0.9710` | `0.9179` (`0.945×`) | — |
+| Stage 5b (`3k`) | `s5b_hopera_hnet_iso_pool` (`4.92×`) | `15,022,155` | Packed pool `3k` (`1.0×` FLOP) | `1.5740` | `0.9599` | `0.9052` (`0.943×`) | `60.8 / 256` |
+| Control (`3k`) | `s4_mtp4_swa_p16_pool` | `5,696,523` | Packed pool `3k` | `1.5203` | `0.9253` | `0.8682` (`0.938×`) | **`72.8 / 320`** |
+| **OPERA-v10 (`3k`)** | **`v10_sheaf_seq_p32_pool`** | `5,667,243` | Packed pool `3k` | **`1.5130`** | **`0.9204`** | **`0.8605`** (`0.935×`) | `64.4 / 320` |
+| Chinchilla (`9k`) | `tf_rope_5m_best_pool_9k` (`RoPE+QKNorm+Muon`) | `5,523,715` | Packed pool `9k` (`73.7M` B) | `1.4296` | `0.8611` | `0.9386` (`1.090×`) | — |
+| Chinchilla (`9k`) | `gd_p8_h200_pool_9k` (Stage-0 OPERA) | `5,690,087` | Packed pool `9k` (`73.7M` B) | `1.4367` | `0.8681` | `0.8166` (`0.941×`) | — |
+| **OPERA-v10 (`9k`)** | **`v10_sheaf_seq_p32_pool_9k`** | `5,667,243` | Packed pool `9k` (`73.7M` B) | **`1.3738`** (**`−0.0558`**) | **`0.8295`** | **`0.7748`** (**`0.934×`**, **`−0.1638`**) | **`87.2 / 320`** |
+| `OPERA-v11a` (`3k`) | `v11a_pericob_p32_pool` (`PeriCobNorm`) | `5,668,203` | Packed pool `3k` | `1.5122` (`−0.0008`) | `0.9172` | `0.8593` (`0.937×`) | `63.6 / 320` |
+| `OPERA-v11b` (`3k`) | `v11b_logdecay_only_p32_pool` (`log_gated`, falsified) | `5,667,357` | Packed pool `3k` | `1.5204` (`+0.0074`) | `0.9240` | `0.8647` (`0.936×`) | `61.0 / 320` |
+| **`OPERA-v11c` (`3k`)** | **`v11c_bytestem_only_p32_pool`** (`byte_stem_dim=112, H=37`) | **`5,681,187`** | Packed pool `3k` | **`1.5066`** (**`−0.0064`**) | `0.9179` | `0.8575` (`0.934×`) | `62.9 / 320` |
+| **`OPERA-v11c` (`3k`)** | **`v11c_pericob_bytestem_p32_pool`** (`PeriCobNorm + stem`) | `5,682,147` | Packed pool `3k` | `1.5068` (`−0.0062`) | `0.9180` | **`0.8574`** (`0.934×`) | `62.8 / 320` |
+| **`OPERA-v11c` (`9k`)** | **`v11c_bytestem_only_p32_pool_9k`** (`byte_stem_dim=112, H=37`) | **`5,681,187`** | Packed pool `9k` (`73.7M` B) | **`1.3698`** (**`−0.0598`** vs RoPE) | **`0.8279`** | **`0.7729`** (**`0.934×`**, **`−0.1657`** vs RoPE) | `86.9 / 320` |
+
+## 4. Detailed Pre-Registrations
 - Stage 1a: [OPERA_GDelta_v2_prereg.md](OPERA_GDelta_v2_prereg.md)
 - Stage 2: [OPERA_GDelta_v3_Structural_prereg.md](OPERA_GDelta_v3_Structural_prereg.md)
 - Stage 3a & 3b: [OPERA_Lattice_prereg.md](OPERA_Lattice_prereg.md)
+- Stage 4 Frontier: [OPERA_Stage4_Frontier_prereg.md](OPERA_Stage4_Frontier_prereg.md)
+- Stage 5 `H-OPERA`: [OPERA_Stage5_HOPERA_prereg.md](OPERA_Stage5_HOPERA_prereg.md)
+- **OPERA-v10 Theoretical Revision:** [OPERA_v10_Theoretical_Revision_prereg.md](OPERA_v10_Theoretical_Revision_prereg.md)
+- **OPERA-v11 Bottleneck Ablations:** [OPERA_v11_Bottleneck_Ablations_prereg.md](OPERA_v11_Bottleneck_Ablations_prereg.md)

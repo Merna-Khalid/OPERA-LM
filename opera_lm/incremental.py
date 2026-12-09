@@ -118,6 +118,7 @@ class OperaDecoder:
     def reset(self):
         """Drop all cached state (new conversation / context truncation)."""
         self.t = 0
+        self.chunk_pos = 0
         # The Fenwick frontier, not the whole tree. A node is read twice
         # after it is built: as the left child of its parent (when its
         # sibling arrives) and as a fold block of the prefixes in between.
@@ -139,7 +140,7 @@ class OperaDecoder:
         if getattr(self.model, 'hmem_nb', 0):
             n = self.model.hmem_nb
             rule = getattr(self.model, 'hmem_rule', 'hebbian')
-            if rule == 'gdelta':
+            if rule in ('gdelta', 'gdelta_qkv'):
                 P = self.model.hmem_delta_p
                 self.hmem_M = [torch.zeros(n, P, P, device=self.device)
                                for _ in range(self.model.num_layers)]
@@ -160,9 +161,12 @@ class OperaDecoder:
         else:
             self.hmem_M = self.hmem_kprev = None
             self.hmem_M_chunk = None
-        # stream_conv: the last K stream inputs of each layer (row 0 = newest)
+        # stream_conv / ffn_conv: the last K inputs per layer (row 0 = newest)
         self.sconv_hist = ([None] * L
                            if getattr(self.model, 'stream_conv_w', None) is not None
+                           else None)
+        self.fconv_hist = ([None] * L
+                           if getattr(self.model, 'ffn_conv_w', None) is not None
                            else None)
         # ctx_trace: per layer the running numerators [K, d] (fp32) and the
         # shared running denominators [K]
@@ -181,6 +185,22 @@ class OperaDecoder:
                         for _ in range(self.model.num_layers)]
         else:
             self.mem = None
+        if getattr(self.model, 'chunk_mode', 'none') != 'none':
+            if getattr(self.model, 'codec_layers', 1) > 1:
+                self._b_enc_st = [{} for _ in range(self.model.codec_layers)]
+                self._b_dec_st = [{} for _ in range(self.model.codec_layers)]
+            else:
+                self._b_enc_st = {}
+                self._b_dec_st = {}
+            self._prev_rk = None
+            self._z_bar = torch.zeros(self.model.d_model, device=self.device)
+        else:
+            self._b_enc_st = self._b_dec_st = self._prev_rk = self._z_bar = None
+        self.sheaf_prev_prefix = (
+            [torch.zeros(self.model.d_model, device=self.device) for _ in range(L)]
+            if getattr(self.model, 'block_mode', 'coupled') == 'sheaf_seq' else None)
+        self.bstem_uhist = None
+        self.bstem_vhist = None
 
     def _embed_position(self, token_id, t, geom=None, geom_block=0):
         """Embedding + positional contribution for position t (eval: no
@@ -204,6 +224,28 @@ class OperaDecoder:
         if geom is not None:
             mask = torch.ones((), dtype=torch.bool, device=self.device)
             x = inject_geometry(x, geom, mask, m.nb_model, geom_block)
+        if getattr(m, 'byte_stem_dim', 0) > 0:
+            es = m.byte_stem_norm(x.unsqueeze(0))[0]
+            u_s, v_s = m.byte_stem_in(es).chunk(2, dim=-1)
+            wu = m.byte_stem_conv_u.float()
+            Ku = wu.shape[1]
+            hu = self.bstem_uhist
+            if hu is None:
+                hu = u_s.new_zeros(Ku, u_s.shape[-1], dtype=torch.float32)
+            hu = torch.cat([u_s.float().unsqueeze(0), hu[:Ku - 1]], 0)
+            self.bstem_uhist = hu
+            u_c = (u_s.float() + (hu * wu.t()).sum(0)).to(u_s.dtype)
+
+            wv = m.byte_stem_conv_v.float()
+            Kv = wv.shape[1]
+            hv = self.bstem_vhist
+            if hv is None:
+                hv = v_s.new_zeros(Kv, v_s.shape[-1], dtype=torch.float32)
+            hv = torch.cat([v_s.float().unsqueeze(0), hv[:Kv - 1]], 0)
+            self.bstem_vhist = hv
+            v_c = (v_s.float() + (hv * wv.t()).sum(0)).to(v_s.dtype)
+
+            x = x + m.peri_stem_norm(m.byte_stem_out(F.silu(u_c) * v_c).unsqueeze(0))[0]
         return x
 
     def _fold_twist(self, blk, level, layer_idx):
@@ -219,12 +261,10 @@ class OperaDecoder:
         vy2 = vx * s + vy * c
         return torch.stack([sc, vx2, vy2, vz], dim=-1).reshape(m.d)
 
-    @torch.no_grad()
-    def append(self, token_id, geom=None, geom_block=0):
+    def _step_backbone_vec(self, x):
         m = self.model
-        t = self.t
+        t = self.chunk_pos
         d = m.d                        # tree width
-        x = self._embed_position(int(token_id), t, geom, geom_block)
         head_in = None
         stream_hist = [x] if getattr(m, 'dense_stream', False) else None
         prev_new_nodes = None
@@ -373,6 +413,15 @@ class OperaDecoder:
                     w_fa = torch.softmax(sc_fa, dim=-1).to(v_fa.dtype)
                     ctx_fa = torch.einsum('hs,shd->hd', w_fa, v_fa).reshape(d)
                     prefix = prefix + (m.fa_gain[l] * m.fa_out[l](ctx_fa)).to(prefix.dtype)
+                if getattr(m, 'fenwick_loglin', False):
+                    lam_all = F.softplus(m.fll_level_gate[l](leaf).float())
+                    lv_idx = torch.tensor([min(lv, 15) for lv, _ in blocks],
+                                          device=self.device, dtype=torch.long)
+                    blks = torch.stack([b.float() for _, b in blocks], dim=0)
+                    w_ll = lam_all[lv_idx]
+                    w_ll = w_ll / w_ll.sum().clamp_min(1e-6)
+                    ctx_ll = (w_ll[:, None] * blks).sum(dim=0).to(prefix.dtype)
+                    prefix = prefix + m.fll_out_gain[l].to(prefix.dtype) * ctx_ll
 
                 # T1.4: rank-one delta-rule update of this layer's memory
                 # from the new leaf, then content query from the prefix.
@@ -393,12 +442,22 @@ class OperaDecoder:
             if m.tree_out is not None:
                 prefix = m.tree_out[l](prefix)
 
-            # hmem: bind (previous key, this value), accumulate, unbind with
-            # this position's key -- same ops as model._hmem_read, one row.
-            x_hmem = leaf if getattr(m, 'hmem_in_norm', False) else x
-            if getattr(m, 'hmem_tree_cond', False):
-                x_hmem = x_hmem + (
-                    m.hmem_tree_gate[l].to(x_hmem.dtype) * m.hmem_tree_norm[l](prefix))
+            if getattr(m, 'block_mode', 'coupled') == 'sheaf_seq':
+                prev_p = self.sheaf_prev_prefix[l].to(prefix.dtype)
+                self.sheaf_prev_prefix[l] = prefix.detach()
+                if getattr(m, 'peri_cob_norm', None) is not None:
+                    frame_u = (m.peri_tree_norm[l](m.mix_out[l](prefix))
+                               + m.peri_cob_norm[l](m.sheaf_cob[l](leaf - prev_p)))
+                else:
+                    frame_u = m.peri_tree_norm[l](
+                        m.mix_out[l](prefix) + m.sheaf_cob[l](leaf - prev_p))
+                x = x + frame_u
+                x_hmem = m.hmem_frame_norm[l](x)
+            else:
+                x_hmem = leaf if getattr(m, 'hmem_in_norm', False) else x
+                if getattr(m, 'hmem_tree_cond', False):
+                    x_hmem = x_hmem + (
+                        m.hmem_tree_gate[l].to(x_hmem.dtype) * m.hmem_tree_norm[l](prefix))
             mem_out = None
             if self.hmem_M is not None:
                 from .model import quat_mul, quat_conj, quat_mul_conj_a
@@ -471,6 +530,48 @@ class OperaDecoder:
                     mem_out = (
                         m.hmem_gain[l] * m.hmem_o[l](r_cat.to(prefix.dtype))
                     ).to(prefix.dtype)
+                elif getattr(m, 'hmem_rule', 'hebbian') == 'gdelta_qkv':
+                    H, P = m.hmem_nb, m.hmem_delta_p
+                    D = H * P
+                    xk = (prefix if getattr(m, 'hmem_key_src', 'current') == 'prefix'
+                          else x_hmem)
+                    qr = m.hmem_q[l](x_hmem)
+                    kr = m.hmem_k[l](xk)
+                    vr = m.hmem_v[l](x_hmem)
+                    if getattr(m, 'hmem_conv', 0):
+                        y = torch.cat([qr, kr, vr], dim=-1)
+                        K = m.hmem_conv
+                        h = self.hmem_yhist[l]
+                        if h is None:
+                            h = y.new_zeros(K, y.shape[-1])
+                        h = torch.cat([y.unsqueeze(0), h[:K - 1]], 0)
+                        self.hmem_yhist[l] = h
+                        yc = m._hmem_conv_row(h, l)
+                        qr, kr, vr = yc[:D], yc[D:2 * D], yc[2 * D:]
+                    q = F.normalize(F.silu(qr.float()).reshape(H, P), dim=-1)
+                    k = F.normalize(F.silu(kr.float()).reshape(H, P), dim=-1)
+                    v = vr.float().reshape(H, P)
+                    if getattr(m, 'hmem_v0_lerp', False):
+                        if l == 0:
+                            lat_v0 = v
+                        else:
+                            g_v0 = torch.sigmoid(m.hmem_v0_gate_up[l - 1](
+                                m.hmem_v0_gate_down[l - 1](x_hmem)).float())
+                            v = v + g_v0[:, None] * (lat_v0 - v)
+                    if getattr(m, 'hmem_decay', 'none') != 'none':
+                        a = m._hmem_lambda(x_hmem, l).float()
+                        if getattr(m, 'hmem_kda_decay', False):
+                            a = a.reshape(H, P)
+                    else:
+                        a = k.new_ones(H)
+                    bt = (m.hmem_delta_beta_max
+                          * torch.sigmoid(m.hmem_beta_gate[l](x_hmem).float()))
+                    S_dec = (a[:, None, :] if a.dim() == 2 else a[:, None, None]) * self.hmem_M[l]
+                    v_hat = torch.einsum('hij,hj->hi', S_dec, k)
+                    S = S_dec + (bt[:, None] * (v - v_hat)).unsqueeze(-1) * k.unsqueeze(-2)
+                    self.hmem_M[l] = S
+                    r = torch.einsum('hij,hj->hi', S, q)
+                    mem_out = m._hmem_out(r, l, prefix.dtype, x_gate=x_hmem)
                 elif getattr(m, 'hmem_rule', 'hebbian') == 'gdelta':
                     H, P = m.hmem_nb, m.hmem_delta_p
                     D = H * P
@@ -506,11 +607,13 @@ class OperaDecoder:
                     k = F.normalize(kr_f, dim=-1)
                     if getattr(m, 'hmem_decay', 'none') != 'none':
                         a = m._hmem_lambda(x_hmem, l).float()
+                        if getattr(m, 'hmem_kda_decay', False):
+                            a = a.reshape(H, P)
                     else:
                         a = k.new_ones(H)
                     bt = (m.hmem_delta_beta_max
                           * torch.sigmoid(m.hmem_beta_gate[l](x_hmem).float()))
-                    S_dec = a[:, None, None] * self.hmem_M[l]
+                    S_dec = (a[:, None, :] if a.dim() == 2 else a[:, None, None]) * self.hmem_M[l]
                     v_hat = torch.einsum('hij,hj->hi', S_dec, self.hmem_kprev[l])
                     S = (S_dec
                          + (bt[:, None] * (v - v_hat)).unsqueeze(-1)
@@ -519,6 +622,10 @@ class OperaDecoder:
                     self.hmem_kprev[l] = k
                     if getattr(m, 'hmem_q_proj', None) is not None:
                         qd = m.hmem_q_proj[l](x_hmem).float().reshape(H, P)
+                        qr = kr_f + m.hmem_q_gain[l].float()[..., None] * qd
+                        q = F.normalize(qr, dim=-1)
+                    elif getattr(m, 'hmem_q_head', None) is not None:
+                        qd = torch.einsum('hp,hpq->hq', kr_f, m.hmem_q_head[l].float())
                         qr = kr_f + m.hmem_q_gain[l].float()[..., None] * qd
                         q = F.normalize(qr, dim=-1)
                     else:
@@ -615,7 +722,7 @@ class OperaDecoder:
                     r = quat_mul_conj_a(q, self.hmem_M[l])
                     mem_out = m._hmem_out(r, l, prefix.dtype, x_gate=x_hmem)
                     self.hmem_kprev[l] = k
-            if mem_out is not None and getattr(m, 'block_mode', 'coupled') != 'clean_split':
+            if mem_out is not None and getattr(m, 'block_mode', 'coupled') not in ('clean_split', 'sheaf_seq'):
                 prefix = prefix + mem_out
 
             # ctx_trace: running means of the layer's stream input at the
@@ -634,21 +741,46 @@ class OperaDecoder:
                 prefix = prefix + (mean * m.ctx_trace_g[l].float().t()).sum(0).to(prefix.dtype)
 
             # Position-wise cross-layer mixing, as in forward().
-            if getattr(m, 'block_mode', 'coupled') == 'split':
-                x = x + m.mix_out[l](prefix)
-                x = x + m._apply_ffn(m.ffn_norm[l](x), l)
-            elif getattr(m, 'block_mode', 'coupled') == 'clean_split':
+            if getattr(m, 'block_mode', 'coupled') in ('split', 'clean_split'):
                 mix = m.mix_out[l](prefix)
-                if getattr(m, 'peri_ln', False):
-                    mix = m.peri_tree_norm[l](mix)
-                if mem_out is not None:
-                    mix = mix + mem_out
-                if getattr(m, 'peri_ln', False):
-                    mix = m.peri_mix_norm[l](mix)
+                if getattr(m, 'block_mode', 'coupled') == 'clean_split':
+                    if getattr(m, 'peri_ln', False):
+                        mix = m.peri_tree_norm[l](mix)
+                    if getattr(m, 'tree_branch_gain', None) is not None:
+                        mix = m.tree_branch_gain[l].to(mix.dtype) * mix
+                    if mem_out is not None:
+                        mix = mix + mem_out
+                    if getattr(m, 'peri_ln', False):
+                        mix = m.peri_mix_norm[l](mix)
                 x = x + mix
-                ffn_u = m._apply_ffn(m.ffn_norm[l](x), l)
-                if getattr(m, 'peri_ln', False):
+                xf_in = m.ffn_norm[l](x)
+                if self.fconv_hist is not None:
+                    w_fc = m.ffn_conv_w[l].float()
+                    Kf = w_fc.shape[1]
+                    hf = self.fconv_hist[l]
+                    if hf is None:
+                        hf = xf_in.new_zeros(Kf, xf_in.shape[-1], dtype=torch.float32)
+                    hf = torch.cat([xf_in.float().unsqueeze(0), hf[:Kf - 1]], 0)
+                    self.fconv_hist[l] = hf
+                    xf_in = (xf_in.float() + (hf * w_fc.t()).sum(0)).to(xf_in.dtype)
+                ffn_u = m._apply_ffn(xf_in, l)
+                if getattr(m, 'block_mode', 'coupled') == 'clean_split' and getattr(m, 'peri_ln', False):
                     ffn_u = m.peri_ffn_norm[l](ffn_u)
+                x = x + ffn_u
+            elif getattr(m, 'block_mode', 'coupled') == 'sheaf_seq':
+                if mem_out is not None:
+                    x = x + m.peri_mix_norm[l](mem_out)
+                xf_in = m.ffn_norm[l](x)
+                if self.fconv_hist is not None:
+                    w_fc = m.ffn_conv_w[l].float()
+                    Kf = w_fc.shape[1]
+                    hf = self.fconv_hist[l]
+                    if hf is None:
+                        hf = xf_in.new_zeros(Kf, xf_in.shape[-1], dtype=torch.float32)
+                    hf = torch.cat([xf_in.float().unsqueeze(0), hf[:Kf - 1]], 0)
+                    self.fconv_hist[l] = hf
+                    xf_in = (xf_in.float() + (hf * w_fc.t()).sum(0)).to(xf_in.dtype)
+                ffn_u = m.peri_ffn_norm[l](m._apply_ffn(xf_in, l))
                 x = x + ffn_u
             else:
                 mixed = m._apply_ffn(prefix, l)
@@ -662,8 +794,59 @@ class OperaDecoder:
             head_in = (m.stream_norm[l](x) if m.head_mode == 'stream'
                        else prefix)
 
+        self.chunk_pos += 1
+        return head_in
+
+    @torch.no_grad()
+    def append(self, token_id, geom=None, geom_block=0):
+        m = self.model
+        cm = getattr(m, 'chunk_mode', 'none')
+        if cm == 'none':
+            x = self._embed_position(int(token_id), self.t, geom, geom_block)
+            head_in = self._step_backbone_vec(x)
+            self.t += 1
+            return m.apply_head(head_in.reshape(1, 1, -1))[0, 0]     # [vocab]
+        tid = int(token_id)
+        tok = torch.tensor([[tid]], dtype=torch.long, device=self.device)
+        x_b = m.word_emb(tok)[0, 0]
+        if m.b_enc is not None:
+            x_enc = m.b_enc.step_one(x_b, self._b_enc_st)
+        else:
+            for blk, st_i in zip(m.b_enc_layers, self._b_enc_st):
+                x_b = blk.step_one(x_b, st_i)
+            x_enc = x_b
+        if cm == 'spacebyte':
+            is_boundary = True if self.t == 0 else bool(m._spacelike_lut[tid].item())
+            p_t = 1.0 if is_boundary else 0.0
+        else:
+            hr = m.chunk_norm(x_enc.unsqueeze(0))[0]
+            rq = F.normalize(m.chunk_rq(hr).float(), dim=-1, eps=1e-6)
+            rk = F.normalize(m.chunk_rk(hr).float(), dim=-1, eps=1e-6)
+            if self.t == 0:
+                p_t = 1.0
+                is_boundary = True
+            else:
+                cos_t = float((rq * self._prev_rk).sum().clamp(-1.0, 1.0).item())
+                p_t = 0.5 * (1.0 - cos_t)
+                is_boundary = (p_t >= 0.5)
+            self._prev_rk = rk
+        if is_boundary:
+            u_m = m.chunk_up(m.chunk_up_norm(x_enc.unsqueeze(0)))[0]
+            z_m = self._step_backbone_vec(u_m)
+            if cm == 'hnet':
+                self._z_bar = (p_t * z_m.float() + (1.0 - p_t) * self._z_bar.float()).to(x_enc.dtype)
+            else:
+                self._z_bar = z_m
+        y_b = x_enc + m.chunk_down(self._z_bar.unsqueeze(0))[0]
+        if m.b_dec is not None:
+            y_dec = m.b_dec.step_one(y_b, self._b_dec_st)
+        else:
+            y_dec = y_b
+            for blk, st_i in zip(m.b_dec_layers, self._b_dec_st):
+                y_dec = blk.step_one(y_dec, st_i)
+        h_dec = m.b_final_norm(y_dec.unsqueeze(0))[0]
         self.t += 1
-        return m.apply_head(head_in.reshape(1, 1, -1))[0, 0]     # [vocab]
+        return m.apply_head(h_dec.reshape(1, 1, -1))[0, 0]
 
     def prefill(self, token_ids):
         """Feed a prompt; returns the logits after its last token."""
@@ -684,7 +867,20 @@ class OperaDecoder:
                           self.mem,
                           getattr(self, 'hmem_yhist', None),
                           getattr(self, 'sconv_hist', None),
-                          getattr(self, 'ctx_num', None)):
+                          getattr(self, 'fconv_hist', None),
+                          getattr(self, 'ctx_num', None),
+                          getattr(self, 'sheaf_prev_prefix', None)):
             if per_layer is not None:
                 n += sum(x.numel() for x in per_layer if x is not None)
+        for st in (self._b_enc_st, self._b_dec_st):
+            if isinstance(st, list):
+                for s_i in st:
+                    n += sum(x.numel() for x in s_i.values() if x is not None)
+            elif st is not None:
+                n += sum(x.numel() for x in st.values() if x is not None)
+        for x in (self._prev_rk, self._z_bar,
+                  getattr(self, 'bstem_uhist', None),
+                  getattr(self, 'bstem_vhist', None)):
+            if x is not None:
+                n += x.numel()
         return n

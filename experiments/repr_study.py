@@ -689,6 +689,122 @@ for _sfx in ('', '_s43', '_s44'):
                               aux_anneal_frac=0.5, aux_weight=0.0, **_kw)
             ARMS[_m] = ('bytes', 1024, 320, 80)
             LAYERS[_m] = 3
+    # Stage 4 Frontier Sweep (docs/OPERA_Stage4_Frontier_prereg.md):
+    _S4_BASE = dict(block_mode='clean_split', ffn_type='swiglu', ffn_dim=320,
+                    hmem_in_norm=True, hmem_tree_cond=True, hmem_delta_p=16,
+                    peri_ln=True, hmem_v0_lerp=True, dense_stream='convex')
+    for _nm, _arch_ex, _rec_ex in (
+            ('s4_kda_neg_p16',      dict(hmem_nb=80, hmem_kda_decay=True,
+                                         hmem_delta_beta_max=2.0,
+                                         hmem_beta_init_bias=-1.1), {}),
+            ('s4_qgate_conv_p16',   dict(hmem_nb=77, hmem_conv=4,
+                                         hmem_q_mode='head_map',
+                                         hmem_out_gate='lora_sigmoid'), {}),
+            ('s4_loglin_hymba_p16', dict(hmem_nb=75, hymba_sym_norm=True,
+                                         fenwick_loglin=True,
+                                         fold_gate='separate'), {}),
+            ('s4_relu2_canon_p16',  dict(hmem_nb=79, ffn_type='relu2',
+                                         ffn_dim=552, ffn_conv=4), {}),
+            ('s4_mtp4_swa_p16',     dict(hmem_nb=82),
+                                    dict(mtp_k=4, mtp_weight=0.3,
+                                         swa_frac=0.20, swa_every=25))):
+        for _tag_sfx in ('', '_pool', '_pool_9k'):
+            _m = _nm + _tag_sfx + _sfx
+            _kw = {**_DP, **_GD2_BASE, **_S4_BASE, **_arch_ex}
+            ARCH[_m] = _kw
+            RECIPE[_m] = dict(optimizer='muon', muon_lr=0.02,
+                              muon_include='fusion_gate', muon_wd=0.01,
+                              aux_anneal_frac=0.5, aux_weight=0.0,
+                              **_kw, **_rec_ex)
+            ARMS[_m] = ('bytes', 1024, 320, 80)
+            LAYERS[_m] = 3
+    # Stage 5 H-OPERA Sweep (docs/OPERA_Stage5_HOPERA_prereg.md):
+    _S5_BASE = dict(block_mode='clean_split', ffn_type='swiglu',
+                    hmem_in_norm=True, hmem_tree_cond=True, tree_gate_init=0.5,
+                    sym_branch_scale=True, hmem_rule='gdelta_qkv', hmem_conv=4,
+                    hmem_delta_p=16, peri_ln=True, hmem_v0_lerp=True,
+                    dense_stream='convex')
+    for _nm, _d_m, _arch_ex, _rec_ex in (
+            ('s5_qkv_ctrl_p16',    320, dict(ffn_dim=320, hmem_nb=61,
+                                             chunk_mode='none'), {}),
+            ('s5_hopera_space_p16', 384, dict(ffn_dim=384, hmem_nb=33,
+                                              chunk_mode='spacebyte',
+                                              d_byte=192, hmem_b_nb=16,
+                                              hmem_b_p=16, ffn_b_dim=192), {}),
+            ('s5_hopera_hnet_p16',  384, dict(ffn_dim=384, hmem_nb=32,
+                                              chunk_mode='hnet', chunk_ratio=4.5,
+                                              d_byte=192, hmem_b_nb=16,
+                                              hmem_b_p=16, ffn_b_dim=192),
+                                         dict(chunk_ratio_weight=0.03))):
+        for _tag_sfx in ('', '_pool', '_pool_9k'):
+            _m = _nm + _tag_sfx + _sfx
+            _kw = {**_DP, **_GD2_BASE, **_S5_BASE, **_arch_ex}
+            ARCH[_m] = _kw
+            RECIPE[_m] = dict(optimizer='muon', muon_lr=0.02,
+                              muon_include='fusion_gate', muon_wd=0.01,
+                              aux_anneal_frac=0.5, aux_weight=0.0,
+                              **_kw, **_rec_ex)
+            ARMS[_m] = ('bytes', 1024, _d_m, _d_m // 4)
+            LAYERS[_m] = 3
+    # OPERA-v10 Theoretical Revision (docs/OPERA_v10_Theoretical_Revision_prereg.md):
+    _V10_MTP_REC = dict(mtp_k=4, mtp_weight=0.3, swa_frac=0.20, swa_every=25)
+    for _nm, _d_m, _arch_ex, _rec_ex in (
+            ('v10_sheaf_seq_p32', 320,
+             dict(block_mode='sheaf_seq', ffn_type='swiglu', ffn_dim=320,
+                  hmem_rule='gdelta', hmem_delta_p=32, hmem_nb=38, hmem_conv=4,
+                  hmem_in_norm=True, hmem_tree_cond=False, peri_ln=True,
+                  hmem_v0_lerp=True, dense_stream='convex'),
+             _V10_MTP_REC),
+            ('s5b_hopera_hnet_iso', 512,
+             dict(block_mode='clean_split', ffn_type='swiglu', ffn_dim=512,
+                  hmem_rule='gdelta', hmem_delta_p=16, hmem_nb=108,
+                  hmem_in_norm=True, hmem_tree_cond=True, peri_ln=True,
+                  hmem_v0_lerp=True, dense_stream='convex',
+                  chunk_mode='hnet', chunk_ratio=4.5, codec_layers=2,
+                  codec_rule='gdelta', d_byte=256, hmem_b_nb=28, hmem_b_p=16,
+                  ffn_b_dim=256),
+             dict(chunk_ratio_weight=0.03, **_V10_MTP_REC))):
+        for _tag_sfx in ('', '_pool', '_pool_9k'):
+            _m = _nm + _tag_sfx + _sfx
+            _kw = {**_DP, **_GD2_BASE, **_arch_ex}
+            ARCH[_m] = _kw
+            RECIPE[_m] = dict(optimizer='muon', muon_lr=0.02,
+                              muon_include='fusion_gate', muon_wd=0.01,
+                              aux_anneal_frac=0.5, aux_weight=0.0,
+                              **_kw, **_rec_ex)
+            ARMS[_m] = ('bytes', 1024, _d_m, _d_m // 4)
+            LAYERS[_m] = 3
+    # OPERA-v11 Step-by-Step Bottleneck Ablations (docs/OPERA_v11_Bottleneck_Ablations_prereg.md):
+    _V11_BASE = dict(block_mode='sheaf_seq', ffn_type='swiglu', ffn_dim=320,
+                     hmem_rule='gdelta', hmem_delta_p=32, hmem_nb=38, hmem_conv=4,
+                     hmem_in_norm=True, hmem_tree_cond=False, peri_ln=True,
+                     hmem_v0_lerp=True, dense_stream='convex')
+    for _nm, _arch_ex in (
+            ('v11a_pericob_p32',
+             dict(peri_cob_norm=True)),
+            ('v11b_logdecay_p32',
+             dict(peri_cob_norm=True, hmem_decay='log_gated')),
+            ('v11b_logdecay_only_p32',
+             dict(hmem_decay='log_gated')),
+            ('v11c_bytestem_p32',
+             dict(peri_cob_norm=True, hmem_decay='log_gated',
+                  byte_stem_dim=112, hmem_nb=37)),
+            ('v11c_pericob_bytestem_p32',
+             dict(peri_cob_norm=True, byte_stem_dim=112, hmem_nb=37)),
+            ('v11c_log_bytestem_p32',
+             dict(hmem_decay='log_gated', byte_stem_dim=112, hmem_nb=37)),
+            ('v11c_bytestem_only_p32',
+             dict(byte_stem_dim=112, hmem_nb=37))):
+        for _tag_sfx in ('', '_pool', '_pool_9k'):
+            _m = _nm + _tag_sfx + _sfx
+            _kw = {**_DP, **_GD2_BASE, **_V11_BASE, **_arch_ex}
+            ARCH[_m] = _kw
+            RECIPE[_m] = dict(optimizer='muon', muon_lr=0.02,
+                              muon_include='fusion_gate', muon_wd=0.01,
+                              aux_anneal_frac=0.5, aux_weight=0.0,
+                              **_kw, **_V10_MTP_REC)
+            ARMS[_m] = ('bytes', 1024, 320, 80)
+            LAYERS[_m] = 3
 
 
 def scale_arm(name):

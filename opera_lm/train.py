@@ -10,7 +10,7 @@ import torch.nn as nn
 
 from .model import OperaSpinorFenwickTree, count_params, fold_work_counts
 from .losses import (lm_loss, train_lm_loss, msup_loss, future_bag_loss,
-                     far_repeat_mask)
+                     far_repeat_mask, mtp_loss)
 from .data import load_data
 from .packed import packed_stats
 
@@ -412,6 +412,15 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
           hmem_tree_cond=False, hmem_head_norm=False, fenwick_attn_heads=0,
           hmem_lattice=False, tree_lattice=False, dense_stream=False,
           peri_ln=False, hmem_v0_lerp=False, hmem_v0_rank=32,
+          hmem_kda_decay=False, hmem_kda_rank=32,
+          hmem_beta_init_bias=0.0, hmem_og_rank=32,
+          hymba_sym_norm=False, fenwick_loglin=False, ffn_conv=0,
+          tree_gate_init=0.0, sym_branch_scale=False,
+          chunk_mode='none', chunk_ratio=4.5, chunk_ratio_weight=0.03,
+          d_byte=192, hmem_b_nb=16, hmem_b_p=16, ffn_b_dim=192,
+          chunk_r_dim=128, codec_layers=1, codec_rule='gdelta_qkv',
+          peri_cob_norm=False, byte_stem_dim=0,
+          mtp_k=1, mtp_weight=0.3, swa_frac=0.0, swa_every=25,
           samuon_gamma=1.0, samuon_warmup_frac=0.3,
           packed_data=None, ddp=False,
           muon_fresh_substr='', muon_fresh_warmup=0,
@@ -567,8 +576,8 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
     if resid_init_scale is not None: tag.append(f'rinit-{resid_init_scale}')
     if hmem_nb: tag.append(f'hmem{hmem_nb}')
     if hmem_decay != 'none': tag.append(f'hdecay-{hmem_decay}')
-    if hmem_rule == 'gdelta':
-        tag.append(f'hrule-gdelta-p{hmem_delta_p}-b{hmem_delta_beta_max:g}')
+    if hmem_rule in ('gdelta', 'gdelta_qkv'):
+        tag.append(f'hrule-{hmem_rule}-p{hmem_delta_p}-b{hmem_delta_beta_max:g}')
     elif hmem_rule != 'hebbian':
         tag.append(f'hrule-{hmem_rule}-c{hmem_chunk}')
     if hmem_cms is not None:
@@ -586,7 +595,8 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
     if ffn_dim: tag.append(f'fdim{ffn_dim}')
     elif ffn_mult != 2.0: tag.append(f'fmult{ffn_mult:g}')
     if hmem_in_norm: tag.append('hinnorm')
-    if hmem_out_gate: tag.append('hogate')
+    if hmem_out_gate:
+        tag.append('hogate' if hmem_out_gate is True else f'hog-{hmem_out_gate}')
     if hmem_q_mode != 'tied': tag.append(f'hq-{hmem_q_mode}')
     if trim_fusion_gate: tag.append('trimfg')
     if tree_mode != 'on': tag.append('notree')
@@ -598,6 +608,23 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
     if dense_stream: tag.append('dstream' if dense_stream is True else f'dstream-{dense_stream}')
     if peri_ln: tag.append('periln')
     if hmem_v0_lerp: tag.append(f'hv0lerp{hmem_v0_rank}')
+    if hmem_kda_decay: tag.append(f'hkda{hmem_kda_rank}')
+    if hmem_beta_init_bias: tag.append(f'hbb{hmem_beta_init_bias:g}')
+    if hymba_sym_norm: tag.append('hymbsym')
+    if fenwick_loglin: tag.append('fll')
+    if ffn_conv: tag.append(f'fconv{ffn_conv}')
+    if tree_gate_init: tag.append(f'tgi{tree_gate_init:g}')
+    if sym_branch_scale: tag.append('symbs')
+    if chunk_mode != 'none':
+        tag.append(f'chk-{chunk_mode}-r{chunk_ratio:g}-db{d_byte}')
+        if codec_layers != 1:
+            tag.append(f'cl{codec_layers}')
+        if codec_rule != 'gdelta_qkv':
+            tag.append(f'cr-{codec_rule}')
+    if peri_cob_norm: tag.append('pcob')
+    if byte_stem_dim: tag.append(f'bstem{byte_stem_dim}')
+    if mtp_k > 1: tag.append(f'mtp{mtp_k}w{mtp_weight:g}')
+    if swa_frac > 0: tag.append(f'swa{swa_frac:g}')
     if ctx_trace: tag.append('ctx' + '-'.join(f'{h:g}' for h in ctx_trace))
     if frame_mode != 'none': tag.append(f'frame-{frame_mode}')
     assert samuon_gamma == 1.0 or optimizer == 'muon', \
@@ -734,6 +761,26 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
                                    peri_ln=peri_ln,
                                    hmem_v0_lerp=hmem_v0_lerp,
                                    hmem_v0_rank=hmem_v0_rank,
+                                   hmem_kda_decay=hmem_kda_decay,
+                                   hmem_kda_rank=hmem_kda_rank,
+                                   hmem_beta_init_bias=hmem_beta_init_bias,
+                                   hmem_og_rank=hmem_og_rank,
+                                   hymba_sym_norm=hymba_sym_norm,
+                                   fenwick_loglin=fenwick_loglin,
+                                   ffn_conv=ffn_conv,
+                                   tree_gate_init=tree_gate_init,
+                                   sym_branch_scale=sym_branch_scale,
+                                   chunk_mode=chunk_mode,
+                                   chunk_ratio=chunk_ratio,
+                                   d_byte=d_byte,
+                                   hmem_b_nb=hmem_b_nb,
+                                   hmem_b_p=hmem_b_p,
+                                   ffn_b_dim=ffn_b_dim,
+                                   chunk_r_dim=chunk_r_dim,
+                                   codec_layers=codec_layers,
+                                   codec_rule=codec_rule,
+                                   peri_cob_norm=peri_cob_norm,
+                                   byte_stem_dim=byte_stem_dim,
                                    hmem_key_norm=hmem_key_norm, product_scale=product_scale,
                                    hmem_conv=hmem_conv, stream_conv=stream_conv,
                                    frame_mode=frame_mode,
@@ -841,23 +888,23 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
                 print(f"  WARNING: gpu_data failed ({e}); CPU sampling", flush=True)
             batch_source = None
 
+    mtp_adapters = None
+    if mtp_k > 1:
+        assert not ddp, "mtp_k > 1 is single-device training-only"
+        mtp_w = d_byte if chunk_mode != 'none' else d
+        mtp_adapters = nn.ModuleList(
+            [nn.Sequential(nn.RMSNorm(mtp_w, eps=1e-6), nn.Linear(mtp_w, mtp_w, bias=False))
+             for _ in range(int(mtp_k) - 1)]).to(torch_device)
+        if is_main:
+            print(f"  MTP-{mtp_k} training-only adapters: {count_params(mtp_adapters):,} params (weight {mtp_weight:g})", flush=True)
+
     warmup = warmup_steps
     if optimizer == 'muon':
-        # T0.1 (roadmap): Muon on matrix-shaped hidden params (rot_free's
-        # per-block 3x3 maps, cross_mlp, untied head), AdamW on embeddings/
-        # gates/gains/scalars. ONE optimizer object -> resume machinery
-        # untouched. Per-group lr is re-set every step from the schedule.
-        # muon_include (stage 0a, single-variable): explicit include-list
-        # evaluated BEFORE the exclusion substrings -- routes the compose
-        # node's fusion matrices into Muon without touching any other
-        # name's routing. Default '' preserves the incumbent partition
-        # byte-for-byte (Path A stays pinned to the 4.8 recipe).
-        # muon_wd (stage 0b): decoupled weight decay on the Muon side.
-        # lo_muon (stage 1): level-orthogonalized updates for the
-        # scale-tied fusion weights via the model's level-capture router.
         from .muon import Muon, LOMuon, split_muon_params
         include = tuple(s for s in muon_include.split(',') if s)
         muon_np, adam_np = split_muon_params(model, include)
+        if mtp_adapters is not None:
+            adam_np = adam_np + [(f'mtp_adapters.{n}', p) for n, p in mtp_adapters.named_parameters()]
         # freeze_substr (ablation, off by default): parameters whose name
         # contains one of these comma-separated substrings stay at their
         # initialization -- no gradient, no update, no weight decay.
@@ -983,10 +1030,12 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
     elif use_foreach:
         # AdamW(foreach=True): fused multi-tensor step. weight_decay=0.0
         # keeps the math equal to Adam so the recipe is unchanged.
-        opt = torch.optim.AdamW(model.parameters(), lr=max_lr,
+        all_p = list(model.parameters()) + (list(mtp_adapters.parameters()) if mtp_adapters is not None else [])
+        opt = torch.optim.AdamW(all_p, lr=max_lr,
                                 weight_decay=0.0, foreach=True)
     else:
-        opt = torch.optim.Adam(model.parameters(), lr=max_lr)
+        all_p = list(model.parameters()) + (list(mtp_adapters.parameters()) if mtp_adapters is not None else [])
+        opt = torch.optim.Adam(all_p, lr=max_lr)
     # OPT: half dtype must be NATIVE to the GPU. bf16 is only fast on
     # Ampere+ (A100/RTX30xx); Turing (T4) and older emulate it. Fall back
     # to fp16 (+GradScaler, below) where bf16 is unsupported.
@@ -1100,6 +1149,11 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
     nan_skips = 0            # batches skipped by the divergence guard
     nan_run = 0              # consecutive non-finite losses (abort at 25)
     last_loss_finite = True  # gates checkpointing (see guard comment below)
+    swa_start = int(steps * (1.0 - float(swa_frac))) if swa_frac > 0 else steps + 1
+    swa_sd = None
+    swa_n = 0
+    clip_params = (list(model.parameters()) + list(mtp_adapters.parameters())
+                   if mtp_adapters is not None else model.parameters())
     for step in range(start_step, steps):
         # aux_anneal_frac=f>0: the non-final layers' loss weight ramps
         # linearly aux_weight -> 0 over the first f*steps (Al-Rfou et
@@ -1199,34 +1253,28 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
                 if future_bag:
                     loss = loss + future_weight * future_bag_loss(
                         model, out.states[-1], token_ids, lengths)
+                if getattr(model, '_last_ratio_loss', None) is not None and chunk_ratio_weight > 0:
+                    loss = loss + chunk_ratio_weight * model._last_ratio_loss
             else:
                 # OPT: final-layer head inside the compiled graph; aux
                 # layers' head computed on aux_frac of positions only.
                 out = model_c(
                     inp_ids, lengths, return_states=True, head_last_only=True)
                 all_logits, states = out.logits, out.states
-                # train_lm_loss calls apply_head(), a custom method, not
-                # forward() -- DDP's wrapper only proxies forward()/
-                # __call__, so model_c.apply_head AttributeErrors under
-                # ddp (caught by the selftest). Use the raw `model` only
-                # in that case; model and the module inside model_c are
-                # the same underlying object, so gradients through
-                # apply_head's params are still tracked by DDP's
-                # reducer hooks regardless of which reference invokes
-                # this op (same reasoning already applied to
-                # msup_loss(model, ...) above). Left as model_c (not
-                # touched) for the non-ddp path, where model_c may be a
-                # torch.compile wrapper and this call site's compiled-
-                # graph behavior is untouched/unverified by this change.
                 head_model = model if ddp else model_c
                 loss, _, _ = train_lm_loss(
                     head_model, states, token_ids, lengths,
                     aux_weight=aux_w,
                     aux_frac=aux_frac, final_logits=all_logits[0],
                     target_weights=tw)
+                if mtp_adapters is not None:
+                    loss = loss + mtp_weight * mtp_loss(
+                        head_model, mtp_adapters, states[-1], token_ids, lengths)
                 if future_bag:
                     loss = loss + future_weight * future_bag_loss(
                         model, states[-1], token_ids, lengths)
+                if getattr(head_model, '_last_ratio_loss', None) is not None and chunk_ratio_weight > 0:
+                    loss = loss + chunk_ratio_weight * head_model._last_ratio_loss
 
         # DIVERGENCE GUARD (added after the 2026-08-23 Kaggle 2xT4 run
         # NaN'd at ~step 7000 and the save branch then overwrote the last
@@ -1274,18 +1322,38 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
             scaler.scale(loss / accum).backward()
             if boundary:
                 scaler.unscale_(opt)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                torch.nn.utils.clip_grad_norm_(clip_params, grad_clip)
                 scaler.step(opt)
                 scaler.update()
                 opt.zero_grad()
                 nan_run = 0
+                if step >= swa_start and (step % swa_every == 0 or step == steps - 1):
+                    with torch.no_grad():
+                        if swa_sd is None:
+                            swa_sd = {k: v.detach().float().clone()
+                                      for k, v in model.state_dict().items()}
+                            swa_n = 1
+                        else:
+                            for k, v in model.state_dict().items():
+                                swa_sd[k].mul_(swa_n / (swa_n + 1)).add_(v.detach().float(), alpha=1.0 / (swa_n + 1))
+                            swa_n += 1
         else:
             (loss / accum).backward()
             if boundary:
-                gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                gnorm = torch.nn.utils.clip_grad_norm_(clip_params, grad_clip)
                 if torch.isfinite(gnorm):
                     opt.step()
                     nan_run = 0
+                    if step >= swa_start and (step % swa_every == 0 or step == steps - 1):
+                        with torch.no_grad():
+                            if swa_sd is None:
+                                swa_sd = {k: v.detach().float().clone()
+                                          for k, v in model.state_dict().items()}
+                                swa_n = 1
+                            else:
+                                for k, v in model.state_dict().items():
+                                    swa_sd[k].mul_(swa_n / (swa_n + 1)).add_(v.detach().float(), alpha=1.0 / (swa_n + 1))
+                                swa_n += 1
                 else:
                     # A finite loss with a non-finite gradient (a rare
                     # overflow spike): clip_grad_norm_ cannot scale inf --
@@ -1349,6 +1417,9 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
                 lambda b: compute_perplexity(eval_model, test_short[:200], max_len, b, device),
                 _eval_batch(32, max_len), device)
             print(f"    per-token perplexity: {ppl:.2f}", flush=True)
+            cs = getattr(model, '_last_chunk_stats', None)
+            if cs is not None:
+                print(f"  chunk stats: F={cs['F']:.3f} ({cs['ratio']:.2f}x compression, M_max={cs['M_max']})", flush=True)
             # raw `model` (not eval_model/model_c): return_energy changes
             # forward()'s control flow, and model_c may be torch.compile'd
             # against the default (return_energy=False) path -- same
@@ -1357,6 +1428,13 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
             _oom_backstop(
                 lambda b: energy_diagnostic(model, test_short[:b], b, device),
                 _eval_batch(32, max_len), device)
+
+    if swa_sd is not None and swa_n > 0:
+        with torch.no_grad():
+            cur_sd = model.state_dict()
+            model.load_state_dict({k: swa_sd[k].to(cur_sd[k].dtype) for k in cur_sd})
+        if is_main:
+            print(f"\n  Loaded uniform tail SWA over {swa_n} snapshots (step >= {swa_start})", flush=True)
 
     if is_main:
         print(f"\n=== Final Evaluation ===", flush=True)
@@ -1401,6 +1479,9 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
     energy = _oom_backstop(
         lambda b: energy_diagnostic(model, test_short[:b], b, device),
         _eval_batch(32, max_len), device)
+    cs_final = getattr(model, '_last_chunk_stats', None)
+    if cs_final is not None:
+        print(f"  chunk stats: F={cs_final['F']:.3f} ({cs_final['ratio']:.2f}x compression, M_max={cs_final['M_max']})", flush=True)
 
     ckpt_path = os.path.join(out_dir, f'{ckpt_stem}.pt')
     torch.save(model.state_dict(), ckpt_path)
@@ -1454,6 +1535,19 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
         'fenwick_attn_heads': fenwick_attn_heads,
         'hmem_lattice': hmem_lattice, 'tree_lattice': tree_lattice,
         'dense_stream': dense_stream,
+        'peri_ln': peri_ln, 'hmem_v0_lerp': hmem_v0_lerp, 'hmem_v0_rank': hmem_v0_rank,
+        'hmem_kda_decay': hmem_kda_decay, 'hmem_kda_rank': hmem_kda_rank,
+        'hmem_beta_init_bias': hmem_beta_init_bias, 'hmem_og_rank': hmem_og_rank,
+        'hymba_sym_norm': hymba_sym_norm, 'fenwick_loglin': fenwick_loglin,
+        'ffn_conv': ffn_conv,
+        'tree_gate_init': tree_gate_init, 'sym_branch_scale': sym_branch_scale,
+        'chunk_mode': chunk_mode, 'chunk_ratio': chunk_ratio,
+        'chunk_ratio_weight': chunk_ratio_weight, 'd_byte': d_byte,
+        'hmem_b_nb': hmem_b_nb, 'hmem_b_p': hmem_b_p, 'ffn_b_dim': ffn_b_dim,
+        'chunk_r_dim': chunk_r_dim, 'codec_layers': codec_layers, 'codec_rule': codec_rule,
+        'peri_cob_norm': peri_cob_norm, 'byte_stem_dim': byte_stem_dim,
+        'mtp_k': mtp_k, 'mtp_weight': mtp_weight,
+        'swa_frac': swa_frac, 'swa_n': swa_n,
         'hmem_conv': hmem_conv, 'stream_conv': stream_conv, 'frame_mode': frame_mode, 'hmem_key_norm': hmem_key_norm, 'product_scale': product_scale, 'ctx_trace': list(ctx_trace or ()), 'node_product': node_product, 'matrix_opt': matrix_opt, 'rot_opt': rot_opt,
         'samuon_gamma': samuon_gamma,
         'samuon_warmup_frac': samuon_warmup_frac,

@@ -239,3 +239,27 @@ def far_repeat_mask(token_ids, lengths, n=8, D=100):
     far = ((prev >= 0) & (pos - prev > D) & (pos >= n - 1)
            & (pos < lens[:, None]))
     return far[:, 1:].to(dev)
+
+
+def mtp_loss(model, mtp_adapters, h_last, token_ids, lengths):
+    """Training-only ordered Multi-Token Prediction (Gloeckle et al., ICML 2024; DeepSeek-V3)."""
+    B, T = token_ids.shape
+    device = token_ids.device
+    tot = h_last.new_zeros(())
+    n_act = 0
+    for idx, ad in enumerate(mtp_adapters):
+        off = idx + 2
+        if T <= off:
+            continue
+        hj = h_last[:, :-off, :] + ad(h_last[:, :-off, :])
+        lg = model.apply_head(hj)
+        tgt = token_ids[:, off:]
+        pos = torch.arange(T - off, device=device)
+        val = (pos[None, :] + off) < lengths[:, None]
+        vsum = val.float().sum().clamp(min=1.0)
+        ce = (F.cross_entropy(lg.reshape(-1, lg.shape[-1]),
+                              tgt.reshape(-1), reduction='none'
+                              ).reshape(B, T - off) * val.float()).sum() / vsum
+        tot = tot + ce
+        n_act += 1
+    return tot / max(n_act, 1)
