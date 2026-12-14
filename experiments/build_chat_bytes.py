@@ -18,16 +18,38 @@ dropped. The loss covers whole conversations (as in opera-chat).
   python experiments/build_chat_bytes.py --out-dir /content/data [--T 2048]
 """
 import argparse
+import hashlib
 import json
 import os
 import pickle
 import random
+import re
 import sys
 
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from opera_lm.chat import encode_conversation                # noqa: E402
+
+_REFUSAL_RE = re.compile(
+    r"^\s*(?:I'm sorry|I am sorry|I apologize|Sorry,|I can't|I cannot|"
+    r"I am unable|I'm unable|As an AI|As a language model|"
+    r"I don't have the ability|I do not have the ability)",
+    re.I,
+)
+
+
+def _keep_conversation(msgs, filter_refusals=False, min_assistant_bytes=0):
+    a_bytes = 0
+    for m in msgs:
+        if m.get('role') == 'assistant':
+            c = m.get('content', '') or ''
+            if filter_refusals and _REFUSAL_RE.match(c):
+                return False, 'refusal'
+            a_bytes += len(c.encode('utf-8'))
+    if min_assistant_bytes and a_bytes < min_assistant_bytes:
+        return False, 'short'
+    return True, None
 
 
 def _messages_of(row):
@@ -70,6 +92,10 @@ def main():
                         '(e.g. --name xl for the combined pool)')
     p.add_argument('--n-test', type=int, default=2000)
     p.add_argument('--limit', type=int, default=0, help='rows per split (testing)')
+    p.add_argument('--filter-refusals', action='store_true',
+                   help='drop conversations containing boilerplate refusal openings')
+    p.add_argument('--min-assistant-bytes', type=int, default=0,
+                   help='drop conversations whose total assistant reply bytes < N')
     args = p.parse_args()
     from datasets import load_dataset
     os.makedirs(args.out_dir, exist_ok=True)
@@ -78,10 +104,9 @@ def main():
         (f'_{args.name}' if args.name else ''))
     datasets = [args.dataset] + args.extra_dataset
 
-    import hashlib
     stats = {}
     for split in ('train', 'test'):
-        seqs, n_cut, n_drop, n_dup = [], 0, 0, 0
+        seqs, n_cut, n_drop, n_dup, n_ref, n_short = [], 0, 0, 0, 0, 0
         seen = set()
         per = []
         for dname in datasets:
@@ -110,7 +135,17 @@ def main():
                 ds = ds.select(range(min(args.limit, len(ds))))
             kept0 = len(seqs)
             for row in ds:
-                ids, cut = encode_conversation(_messages_of(row), args.T)
+                msgs = _messages_of(row)
+                keep, why = _keep_conversation(
+                    msgs, filter_refusals=args.filter_refusals,
+                    min_assistant_bytes=args.min_assistant_bytes)
+                if not keep:
+                    if why == 'refusal':
+                        n_ref += 1
+                    else:
+                        n_short += 1
+                    continue
+                ids, cut = encode_conversation(msgs, args.T)
                 if ids is None:
                     n_drop += 1
                     continue
@@ -125,7 +160,8 @@ def main():
             per.append(dict(dataset=dname, rows=len(ds),
                             kept=len(seqs) - kept0))
         stats[split] = dict(kept=len(seqs), cut=n_cut, dropped=n_drop,
-                            duplicates=n_dup,
+                            duplicates=n_dup, filtered_refusals=n_ref,
+                            filtered_short=n_short,
                             bytes=int(sum(len(s) for s in seqs)),
                             per_dataset=per)
         print(split, stats[split], flush=True)

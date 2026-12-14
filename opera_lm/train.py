@@ -10,7 +10,7 @@ import torch.nn as nn
 
 from .model import OperaSpinorFenwickTree, count_params, fold_work_counts
 from .losses import (lm_loss, train_lm_loss, msup_loss, future_bag_loss,
-                     far_repeat_mask, mtp_loss)
+                     far_repeat_mask, mtp_loss, assistant_target_mask)
 from .data import load_data
 from .packed import packed_stats
 
@@ -424,7 +424,8 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
           samuon_gamma=1.0, samuon_warmup_frac=0.3,
           packed_data=None, ddp=False,
           muon_fresh_substr='', muon_fresh_warmup=0,
-          grad_clip=1.0, muon_lr_resume_scale=1.0):
+          grad_clip=1.0, muon_lr_resume_scale=1.0,
+          assistant_only_loss=False, milestone_steps=()):
     # DDP (multi-GPU data parallelism, added for the Kaggle 2xT4 tier --
     # a single T4 measured ~8.5x slower than the project's A100, so real
     # multi-GPU throughput matters there in a way it didn't on Colab).
@@ -797,10 +798,24 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
         # of whatever produced init_weights_from, so this is not --resume
         # (which requires an identical tag/config to find its own
         # train_ckpt and also restores optimizer+RNG state).
-        sd = torch.load(init_weights_from, map_location=torch_device, weights_only=True)
+        if str(init_weights_from).endswith('_train_ckpt.pt'):
+            sd = torch.load(init_weights_from, map_location=torch_device,
+                            weights_only=False)
+        else:
+            try:
+                sd = torch.load(init_weights_from, map_location=torch_device,
+                                weights_only=True)
+            except Exception:
+                sd = torch.load(init_weights_from, map_location=torch_device,
+                                weights_only=False)
+        ckpt_step_msg = ''
+        if isinstance(sd, dict) and 'model' in sd and 'step' in sd:
+            ckpt_step_msg = f" (mid-run train_ckpt at step {sd['step']})"
+            sd = sd['model']
         model.load_state_dict(sd)
         if is_main:
-            print(f"  Initialized weights from {init_weights_from}", flush=True)
+            print(f"  Initialized weights from {init_weights_from}{ckpt_step_msg}",
+                  flush=True)
     if mem_mode == 'delta' and device == 'mps' and is_main:
         print(f"  WARNING: mem_mode='delta' on device='mps' is untested at "
               f"scale (docs/OPERA_Swarm_Notes.md, T1.4) -- the fp32 "
@@ -1241,6 +1256,10 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
         if far_weight > 0:
             tw = 1.0 + far_weight * far_repeat_mask(
                 token_ids, lengths, far_n, far_d).float()
+        if assistant_only_loss:
+            am = assistant_target_mask(token_ids, lengths)
+            if float(am.sum().item()) > 0.0:
+                tw = am if tw is None else (tw * am)
         with sync_ctx, amp_ctx():
             if msup:
                 out = model_c(inp_ids, lengths, return_levels=True,
@@ -1269,7 +1288,8 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
                     target_weights=tw)
                 if mtp_adapters is not None:
                     loss = loss + mtp_weight * mtp_loss(
-                        head_model, mtp_adapters, states[-1], token_ids, lengths)
+                        head_model, mtp_adapters, states[-1], token_ids, lengths,
+                        target_weights=(am if assistant_only_loss and 'am' in locals() else None))
                 if future_bag:
                     loss = loss + future_weight * future_bag_loss(
                         model, states[-1], token_ids, lengths)
@@ -1411,6 +1431,12 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
                 # Every rank's own stream state, not just rank 0's --
                 # see the resume block above for why.
                 torch.save({'gpu_rng': batch_source.state_dict()}, rank_ckpt)
+
+        if (is_main and milestone_steps and last_loss_finite
+                and (step + 1) in milestone_steps):
+            ms_path = os.path.join(out_dir, f'opera_milestone_step{step + 1}.pt')
+            torch.save(model.state_dict(), ms_path)
+            print(f"    milestone -> {ms_path}", flush=True)
 
         if is_main and step % 1000 == 0 and step > 0:
             ppl = _oom_backstop(

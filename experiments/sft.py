@@ -108,6 +108,15 @@ def main():
     p.add_argument('--out-tag', default='sft',
                    help='writes to $OPERA_RUNS/<arm>_<out-tag> (use a new tag for a '
                         'second stage, e.g. sft_polish)')
+    p.add_argument('--assistant-only', action='store_true',
+                   help='mask SFT loss & MTP-4 strictly onto <|assistant|> turns')
+    p.add_argument('--lr-schedule', default='cosine', choices=['cosine', 'wsd'],
+                   help='LR schedule (cosine or wsd; use wsd for Phase-2 CPT)')
+    p.add_argument('--wsd-decay-frac', type=float, default=0.2,
+                   help='linear decay fraction when --lr-schedule wsd')
+    p.add_argument('--allow-mid-ckpt', action='store_true',
+                   help='if source folder has no final .pt, branch from its '
+                        'mid-run *_train_ckpt.pt (ideal after a WSD Phase 1)')
     args = p.parse_args()
 
     # ---- everything below up to train() is a pre-flight: fail in seconds,
@@ -120,11 +129,20 @@ def main():
     src = args.init_from or os.path.join(rs.OUT, args.arm)
     if os.path.isdir(src):
         pts = [f for f in os.listdir(src)
-               if f.endswith('.pt') and not f.endswith('_train_ckpt.pt')]
-        if len(pts) != 1:
+               if f.endswith('.pt') and not f.endswith('_train_ckpt.pt')
+               and not f.startswith('opera_milestone_')]
+        if len(pts) == 1:
+            init_from = os.path.join(src, pts[0])
+        elif len(pts) == 0 and args.allow_mid_ckpt:
+            mids = [f for f in os.listdir(src) if f.endswith('_train_ckpt.pt')]
+            if len(mids) != 1:
+                sys.exit(f'{src}: expected one final or mid-run checkpoint, '
+                         f'found {mids or "none"}')
+            init_from = os.path.join(src, mids[0])
+            print(f'Branching from mid-run checkpoint: {init_from}', flush=True)
+        else:
             sys.exit(f'{src}: expected exactly one final checkpoint, found '
                      f'{pts or "none"} (is that run finished?)')
-        init_from = os.path.join(src, pts[0])
     elif os.path.isfile(src) and src.endswith('.pt'):
         init_from = os.path.abspath(src)
     else:
@@ -148,7 +166,10 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     plan_path = os.path.join(out_dir, 'sft_plan.json')
     request = dict(batch=args.batch, T=args.T, lr_scale=args.lr_scale,
-                   pool=os.path.abspath(args.pool), init_weights_from=init_from)
+                   pool=os.path.abspath(args.pool), init_weights_from=init_from,
+                   assistant_only=bool(args.assistant_only),
+                   lr_schedule=args.lr_schedule,
+                   wsd_decay_frac=float(args.wsd_decay_frac))
 
     # the plan binds once the run has written a checkpoint; before that a
     # relaunch (e.g. with corrected options) simply re-plans
@@ -156,6 +177,13 @@ def main():
     if started and os.path.exists(plan_path):
         plan = json.load(open(plan_path))
         changed = [k for k in PLAN_KEYS if plan.get(k) != request[k]]
+        if bool(plan.get('assistant_only', False)) != request['assistant_only']:
+            changed.append('assistant_only')
+        if plan.get('lr_schedule', 'cosine') != request['lr_schedule']:
+            changed.append('lr_schedule')
+        if (request['lr_schedule'] == 'wsd' and
+                abs(float(plan.get('wsd_decay_frac', 0.2)) - request['wsd_decay_frac']) > 1e-9):
+            changed.append('wsd_decay_frac')
         if changed:
             sys.exit(f'{out_dir} belongs to a different SFT run ({", ".join(changed)} '
                      f'changed: {[(plan.get(k), request[k]) for k in changed]}). '
@@ -208,8 +236,10 @@ def main():
     # unbiased subset
     data = ([], [c for _, c in tp['test_short'][:N_TEST]], [], 259)
     del tp
-    recipe = rs.device_kernels(rs.RECIPE[args.arm], args.device)
+    recipe = dict(rs.device_kernels(rs.RECIPE[args.arm], args.device))
     recipe['muon_lr'] = recipe.get('muon_lr', 0.02) * args.lr_scale
+    recipe['lr_schedule'] = args.lr_schedule
+    recipe['wsd_decay_frac'] = args.wsd_decay_frac
     if args.device == 'cuda' and os.environ.get('OPERA_TRITON_CUSTOM_OP') == '1':
         # The custom-op path gives rot_free a gradient under torch.compile;
         # the default path (used for pretraining) leaves it frozen. A
@@ -227,7 +257,8 @@ def main():
                 rot_mode='free', data=data, seed=0, out_dir=out_dir, tie=False,
                 packed_data=args.pool, init_weights_from=init_from,
                 max_lr=1e-3 * args.lr_scale, warmup_steps=warmup,
-                save_every=args.save_every, resume=True, **recipe)
+                save_every=args.save_every, resume=True,
+                assistant_only_loss=args.assistant_only, **recipe)
     plan['final_ckpt'] = f"opera_v8_0_{res['config'].replace('+', '_')}.pt"
     json.dump(plan, open(plan_path, 'w'), indent=2)
     ppl = res['test_perplexity_in_length']

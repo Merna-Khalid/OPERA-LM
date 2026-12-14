@@ -59,19 +59,20 @@ def arm_name(d, L, ratio, model='opera', suffix=''):
 
 def opera_arm_suffix(args):
     """--variant ann_sc4 -> '_ann_sc4': option tokens read by
-    repr_study.scale_arm (ann / scK / add); plan, run and fit must all pass
-    the same --variant to address the same arms."""
-    v = getattr(args, 'variant', '') or ''
-    return ('_' + v.strip('_')) if v else ''
+    repr_study.scale_arm (ann / scK / add / v11 / gdnotree / v10tok); appends
+    _s{seed} when seed != 42 so multi-seed runs coexist cleanly."""
+    v = (getattr(args, 'variant', '') or '').strip('_')
+    s = ('_' + v) if v else ''
+    seed = getattr(args, 'seed', 42)
+    if seed is not None and int(seed) != 42:
+        s += f'_s{int(seed)}'
+    return s
 
 
 def tf_arm_suffix(args):
-    """Distinguishes a qk_norm/attn_logit_cap/pe re-run's arm names from an
-    already-written, unfixed tfb_/tft_ entry in repr_summary.json -- so a
-    controlled before/after comparison (docs/OPERA_Mechanisms_Guide.md §8:
-    one variable per run, same-session incumbent) keeps BOTH rows instead
-    of the fixed run silently overwriting the broken one under the same
-    name."""
+    """Distinguishes a qk_norm/attn_logit_cap/pe/seed re-run's arm names from
+    an already-written entry in repr_summary.json -- so controlled comparisons
+    keep both rows cleanly."""
     s = ''
     pe = getattr(args, 'pe', 'auto')
     model = getattr(args, 'model', 'opera')
@@ -87,15 +88,22 @@ def tf_arm_suffix(args):
         s += f'_cap{cap:g}'
     if getattr(args, 'optimizer', 'muon') == 'adamw':
         s += '_adamw'
+    seed = getattr(args, 'seed', 42)
+    if seed is not None and int(seed) != 42:
+        s += f'_s{int(seed)}'
     return s
 
 
 def n_params(d, L, model='opera', vocab_size=259, variant=''):
     import torch
     if model == 'opera':
-        from opera_lm import OperaSpinorFenwickTree, opera_v11_arch_kwargs
+        from opera_lm import (OperaSpinorFenwickTree, opera_v11_arch_kwargs,
+                              opera_gdelta_notree_arch_kwargs)
         vtoks = (variant or '').strip('_').split('_')
-        if 'v11' in vtoks or 'v10tok' in vtoks:
+        if 'gdnotree' in vtoks:
+            kw = dict(vocab_size=vocab_size, d=d, num_layers=L,
+                      **opera_gdelta_notree_arch_kwargs(d, L))
+        elif 'v11' in vtoks or 'v10tok' in vtoks:
             kw = dict(vocab_size=vocab_size, d=d, num_layers=L,
                       **opera_v11_arch_kwargs(d, L, token_mode=('v10tok' in vtoks)))
         else:
@@ -238,6 +246,12 @@ def run(args):
                     cmd += [flag, str(v)]
         if args.device:
             cmd += ['--device', args.device]
+        if getattr(args, 'lr_schedule', None) is not None:
+            cmd += ['--lr-schedule', args.lr_schedule]
+        if getattr(args, 'wsd_decay_frac', None) is not None:
+            cmd += ['--wsd-decay-frac', str(args.wsd_decay_frac)]
+        if model == 'opera' and getattr(args, 'milestone_steps', None):
+            cmd += ['--milestone-steps'] + [str(s) for s in args.milestone_steps]
         if args.muon_lr_scale is not None:
             cmd += ['--muon-lr-scale', str(args.muon_lr_scale)]
         if getattr(args, 'max_lr_scale', None) is not None:
@@ -303,7 +317,7 @@ def fit(args):
     excl = set(args.exclude or [])
     model = getattr(args, 'model', 'opera')
     vtoks = (getattr(args, 'variant', '') or '').strip('_').split('_')
-    wl = args.width_layers or (3 if (model == 'mamba_byte' or (model == 'opera' and 'v11' in vtoks)) else 2)
+    wl = args.width_layers or (3 if (model == 'mamba_byte' or (model == 'opera' and ('v11' in vtoks or 'gdnotree' in vtoks))) else 2)
     width = [p for p in pts if p['L'] == wl and p['arm'].endswith(tag)
              and p['arm'] not in excl]
     res = {}
@@ -441,6 +455,13 @@ def main():
     p.add_argument('--width-layers', type=int, default=None,
                    help='fit only: the layer count of the width ladder '
                         '(default 2; 3 for mamba_byte)')
+    p.add_argument('--lr-schedule', default=None, choices=['cosine', 'wsd'],
+                   help='run only: LR schedule (cosine or wsd)')
+    p.add_argument('--wsd-decay-frac', type=float, default=None,
+                   help='run only: WSD linear decay fraction at tail')
+    p.add_argument('--milestone-steps', type=int, nargs='*', default=[],
+                   help='run only (opera): save clean milestone weights at '
+                        'these 1-indexed steps (e.g. r=20 mark)')
     p.add_argument('--out', default=None, help='plot path (fit)')
     args = p.parse_args()
     if args.cmd in ('plan', 'run') and not args.pool:

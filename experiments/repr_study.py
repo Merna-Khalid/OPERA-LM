@@ -814,11 +814,14 @@ def scale_arm(name):
         return
     d, L = int(m[1]), int(m[2])
     toks = name.split('_')[3:]
-    if 'v11' in toks or 'v10tok' in toks:
-        from opera_lm import opera_v11_arch_kwargs
+    if any(t in toks for t in ('v11', 'v10tok', 'gdnotree')):
+        from opera_lm import opera_v11_arch_kwargs, opera_gdelta_notree_arch_kwargs
         tok_mode = ('v10tok' in toks)
-        kw = dict(opera_v11_arch_kwargs(d, L, token_mode=tok_mode), use_metal=True)
-        for k in ('nb', 'pe_mode', 'fold_mode'):
+        if 'gdnotree' in toks:
+            kw = dict(opera_gdelta_notree_arch_kwargs(d, L), use_metal=True)
+        else:
+            kw = dict(opera_v11_arch_kwargs(d, L, token_mode=tok_mode), use_metal=True)
+        for k in ('nb', 'pe_mode', 'fold_mode', 'rot_mode'):
             kw.pop(k, None)
         ARCH[name] = kw
         RECIPE[name] = dict(optimizer='muon', muon_lr=0.02,
@@ -921,6 +924,13 @@ def main():
                    help='also score the finished arm on the pool test sets '
                         '(experiments/eval_pool.py), e.g. '
                         'assets/packed_bytes_T1024_all')
+    p.add_argument('--lr-schedule', default=None, choices=['cosine', 'wsd'],
+                   help='override recipe lr_schedule (cosine or wsd)')
+    p.add_argument('--wsd-decay-frac', type=float, default=None,
+                   help='final fraction of steps for WSD linear decay')
+    p.add_argument('--milestone-steps', type=int, nargs='*', default=[],
+                   help='optional step counts (1-indexed) to snapshot clean '
+                        'model weights as opera_milestone_step<K>.pt')
     args = p.parse_args()
 
     if args.device is None:
@@ -1009,6 +1019,12 @@ def main():
             recipe['max_lr'] = recipe.get('max_lr', 1e-3) * args.max_lr_scale
         if args.grad_clip is not None:
             recipe['grad_clip'] = args.grad_clip
+        if args.lr_schedule is not None:
+            recipe['lr_schedule'] = args.lr_schedule
+        if args.wsd_decay_frac is not None:
+            recipe['wsd_decay_frac'] = args.wsd_decay_frac
+        if args.milestone_steps:
+            recipe['milestone_steps'] = tuple(args.milestone_steps)
         rot_mode = recipe.pop('rot_mode', 'free')
         res = train(
             steps=args.steps, batch=args.batch, max_len=T,

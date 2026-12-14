@@ -5496,6 +5496,71 @@ def test_v11_ablations():
     assert max((a.grad - b.grad).abs().max().item() for a, b in zip((kg, vg, ag, bg), refs)) < 1e-5
     print(f"  v11 canonical config (320x3 = {npar_v11:,}) & gdelta_triton parity PASS")
 
+    # gdnotree iso-param config + SFT assistant_target_mask verification
+    from opera_lm.model import opera_gdelta_notree_arch_kwargs
+    from opera_lm.chat import encode_conversation
+    from opera_lm.losses import assistant_target_mask
+    with torch.device('meta'):
+        m_nt = OperaSpinorFenwickTree(vocab_size=259, d=320, num_layers=3,
+                                      **opera_gdelta_notree_arch_kwargs(320, 3))
+    npar_nt = sum(p.numel() for p in m_nt.parameters())
+    assert abs(npar_nt - npar_v11) / npar_v11 < 0.01, f"gdnotree {npar_nt:,} not iso with {npar_v11:,}"
+    conv, _ = encode_conversation(
+        [{'role': 'user', 'content': 'Hi'}, {'role': 'assistant', 'content': 'Hello!'}], 128)
+    raw = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]
+    T_m = max(len(conv), len(raw))
+    t_b = torch.zeros(2, T_m, dtype=torch.long)
+    t_b[0, :len(conv)] = torch.tensor(conv)
+    t_b[1, :len(raw)] = torch.tensor(raw)
+    l_m = torch.tensor([len(conv), len(raw)])
+    am = assistant_target_mask(t_b, l_m)
+    # Prompt '<|user|>\nHi\n<|assistant|>\n' has length len("<|user|>\nHi\n<|assistant|>\n") = 25 -> replies start at index 25 (target col 24)
+    prompt_len = len("<|user|>\nHi\n<|assistant|>\n")
+    assert am[0, :prompt_len - 1].sum().item() == 0.0
+    assert am[0, prompt_len - 1:len(conv) - 1].sum().item() == len("Hello!") + 1
+    assert am[1, :len(raw) - 1].sum().item() == len(raw) - 1
+    print(f"  v11 gdnotree ({npar_nt:,}) & assistant_target_mask PASS")
+
+
+def test_flagship_wsd_ckpt_and_minp():
+    """Verify milestone snapshots, mid-run *_train_ckpt.pt init_weights_from,
+    and min_p anti-derailment sampling in opera_lm.chat.stream_generate."""
+    import glob as _glob
+    import tempfile as _tf
+    from opera_lm.chat import format_prompt, stream_generate
+    rng = random.Random(77)
+    train_s = [[rng.randint(3, 258) for _ in range(16)] for _ in range(24)]
+    short_s = [[rng.randint(3, 258) for _ in range(16)] for _ in range(12)]
+    long_s = [[rng.randint(3, 258) for _ in range(32)] for _ in range(12)]
+    common = dict(batch=4, max_len=16, vocab_size=259, d=64, nb=16,
+                  num_layers=2, eval_max_len=32, device='cpu', pe_mode='none',
+                  fold_mode='left', rot_mode='free',
+                  data=(train_s, short_s, long_s, 259), idx2word=None,
+                  compile_mode='off', use_amp=False, gpu_data=False,
+                  warmup_steps=1, lr_schedule='wsd', wsd_decay_frac=0.25,
+                  seed=11)
+    with _tf.TemporaryDirectory() as tmp1, _tf.TemporaryDirectory() as tmp2:
+        train(steps=4, save_every=2, out_dir=tmp1, milestone_steps=(2,),
+              **common)
+        ms_path = os.path.join(tmp1, 'opera_milestone_step2.pt')
+        assert os.path.isfile(ms_path), "missing milestone snapshot"
+        mids = _glob.glob(os.path.join(tmp1, '*_train_ckpt.pt'))
+        assert len(mids) == 1, f"expected 1 mid train_ckpt, got {mids}"
+        res2 = train(steps=2, save_every=0, out_dir=tmp2,
+                     init_weights_from=mids[0], **common)
+        assert math.isfinite(res2['final_loss'])
+
+        m_tiny = OperaSpinorFenwickTree(vocab_size=259, d=64, nb=16,
+                                        num_layers=2, pe_mode='none',
+                                        fold_mode='left').eval()
+        pid = format_prompt([], 'Hi')
+        t_minp = list(stream_generate(m_tiny, pid, max_new=6, temperature=0.7,
+                                      top_p=0.92, min_p=0.15, seed=0))[-1]
+        t_nomp = list(stream_generate(m_tiny, pid, max_new=6, temperature=0.7,
+                                      top_p=0.92, min_p=0.0, seed=0))[-1]
+        assert isinstance(t_minp, str) and isinstance(t_nomp, str)
+    print("  flagship milestone_steps + mid-ckpt init + min_p decoding PASS")
+
 
 _ARMS = [
     test_scan_fold,
@@ -5572,6 +5637,7 @@ _ARMS = [
     test_stage5_hopera,
     test_v10_and_stage5b,
     test_v11_ablations,
+    test_flagship_wsd_ckpt_and_minp,
 ]
 
 

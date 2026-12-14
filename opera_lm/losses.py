@@ -241,7 +241,54 @@ def far_repeat_mask(token_ids, lengths, n=8, D=100):
     return far[:, 1:].to(dev)
 
 
-def mtp_loss(model, mtp_adapters, h_last, token_ids, lengths):
+_ASSIST_TAG = [ord(c) + 3 for c in "<|assistant|>\n"]
+
+
+def assistant_target_mask(token_ids, lengths):
+    """[B, T-1] float mask selecting next-byte targets belonging to
+    `<|assistant|>\\n ... <EOS>` turns (BYTE_OFFSET=3, EOS=2). Rows containing
+    no `<|assistant|>\\n` header fall back to 1.0 over all valid positions so
+    mixed/CPT sequences remain supervised."""
+    B, T = token_ids.shape
+    dev = token_ids.device
+    if T < 2:
+        return torch.ones(B, max(0, T - 1), device=dev, dtype=torch.float32)
+    mask = torch.zeros(B, T - 1, device=dev, dtype=torch.float32)
+    tag = _ASSIST_TAG
+    m = len(tag)
+    rows = token_ids.detach().cpu().tolist()
+    lens = lengths.detach().cpu().tolist()
+    any_tagged = False
+    for b, (row, L) in enumerate(zip(rows, lens)):
+        L = min(int(L), T)
+        if L <= 1:
+            continue
+        found = False
+        i = 0
+        limit = L - m
+        while i <= limit:
+            if row[i:i + m] == tag:
+                found = True
+                any_tagged = True
+                j = i + m
+                while j < L:
+                    mask[b, j - 1] = 1.0
+                    if row[j] == 2:   # EOS finishes assistant turn
+                        j += 1
+                        break
+                    j += 1
+                i = j
+            else:
+                i += 1
+        if not found:
+            mask[b, :L - 1] = 1.0
+    if not any_tagged:
+        pos = torch.arange(T - 1, device=dev)
+        return ((pos[None, :] + 1) < lengths[:, None]).float()
+    return mask
+
+
+def mtp_loss(model, mtp_adapters, h_last, token_ids, lengths, target_weights=None):
     """Training-only ordered Multi-Token Prediction (Gloeckle et al., ICML 2024; DeepSeek-V3)."""
     B, T = token_ids.shape
     device = token_ids.device
@@ -255,11 +302,15 @@ def mtp_loss(model, mtp_adapters, h_last, token_ids, lengths):
         lg = model.apply_head(hj)
         tgt = token_ids[:, off:]
         pos = torch.arange(T - off, device=device)
-        val = (pos[None, :] + off) < lengths[:, None]
-        vsum = val.float().sum().clamp(min=1.0)
+        val = ((pos[None, :] + off) < lengths[:, None]).float()
+        if target_weights is not None:
+            val = val * target_weights[:, off - 1:]
+        vsum = val.sum()
+        if float(vsum.item()) <= 0.0:
+            continue
         ce = (F.cross_entropy(lg.reshape(-1, lg.shape[-1]),
                               tgt.reshape(-1), reduction='none'
-                              ).reshape(B, T - off) * val.float()).sum() / vsum
+                              ).reshape(B, T - off) * val).sum() / vsum.clamp(min=1.0)
         tot = tot + ce
         n_act += 1
     return tot / max(n_act, 1)

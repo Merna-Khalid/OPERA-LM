@@ -13,7 +13,8 @@ import sys
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-from opera_lm import OperaSpinorFenwickTree, opera_v11_arch_kwargs  # noqa: E402
+from opera_lm import (OperaSpinorFenwickTree, opera_v11_arch_kwargs,
+                      opera_gdelta_notree_arch_kwargs)          # noqa: E402
 from opera_lm.losses import lm_loss                         # noqa: E402
 
 
@@ -31,18 +32,22 @@ def main():
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'mps')
     p.add_argument('--layers', type=int, default=None)
     p.add_argument('--variant', default='',
-                   help='architecture variant ("" = legacy L=2/L=4, "v11" = OPERA-v11)')
+                   help='architecture variant ("" = legacy L=2/L=4, "v11", "gdnotree")')
     args = p.parse_args()
     dev = args.device
     vtoks = (args.variant or '').strip('_').split('_')
-    is_v11 = ('v11' in vtoks or 'v10tok' in vtoks)
+    is_notree = ('gdnotree' in vtoks)
+    is_v11 = (is_notree or 'v11' in vtoks or 'v10tok' in vtoks)
     layers = args.layers if args.layers is not None else (3 if is_v11 else 2)
     # compare in full fp32: opera_lm.model enables TF32 on CUDA (~1e-3
     # relative per matmul on Ampere+), which would be measured as error here
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.set_float32_matmul_precision('highest')
-    if is_v11:
+    if is_notree:
+        kw = dict(vocab_size=259, d=320, num_layers=layers,
+                  **opera_gdelta_notree_arch_kwargs(320, layers))
+    elif is_v11:
         kw = dict(vocab_size=259, d=320, num_layers=layers,
                   **opera_v11_arch_kwargs(320, layers, token_mode=('v10tok' in vtoks)))
     else:

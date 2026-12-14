@@ -22,6 +22,33 @@ sys.path.insert(0, HERE)
 import repr_study as rs                                      # noqa: E402
 from arm_utils import _model_kwargs                          # noqa: E402
 
+CARD_V11 = """---
+license: mit
+library_name: opera-lm
+tags: [byte-level, attention-free, no-positional-encoding, position-as-structure, gated-deltanet, opera-v11]
+---
+# {name}
+
+OPERA-v11 (**Position as Structure**): an attention-free, tokenizer-free UTF-8
+byte-level language model. Bottom-up Fenwick binary-tree spinor composition
+and causal sheaf coboundary frames encode sequence position structurally with zero
+positional encodings, paired with rank-32 selective-erase Gated Delta-Rule
+fast-weight memory, multi-scale causal gated byte-ngram stem, Peri-LN SwiGLU,
+and convex dense stream skip fusion. Code: https://github.com/Merna-Khalid/OPERA-LM
+
+- parameters: {params:,}
+- width {d}, {layers} layers, {nb} GDelta P=32 heads/layer, byte stem {stem}
+- {stage}
+{evals}
+```python
+from opera_lm.chat import load_model, format_prompt, stream_generate
+model, cfg = load_model("{repo}")
+for text in stream_generate(model, format_prompt([], "Hello! Who are you?")):
+    pass
+print(text)
+```
+"""
+
 CARD = """---
 license: mit
 library_name: opera-lm
@@ -97,8 +124,11 @@ def main():
                            if args.ckpt_dir else 'pretrained on FineWeb-Edu bytes')
     ev = ''.join(f"- {k}: {v:.4f} BPB\n" for k, v in evals.items() if isinstance(v, float))
     with open(os.path.join(args.out, 'README.md'), 'w') as f:
-        f.write(CARD.format(name=args.push or args.arm, params=params, d=d,
-                            layers=layers, nb=kw.get('hmem_nb', nb), stage=stage,
+        is_v11 = (kw.get('block_mode') == 'sheaf_seq')
+        tmpl = CARD_V11 if is_v11 else CARD
+        f.write(tmpl.format(name=args.push or args.arm, params=params, d=d,
+                            layers=layers, nb=kw.get('hmem_nb', nb),
+                            stem=kw.get('byte_stem_dim', 0), stage=stage,
                             evals=('\nPretraining evaluation (held-out, bits per byte):\n' + ev)
                             if ev else '', repo=args.push or args.out))
     print(f"exported {args.arm} ({params:,} params) -> {args.out}")

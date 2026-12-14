@@ -5045,5 +5045,20 @@ def opera_v11_arch_kwargs(d, num_layers, token_mode=False):
     )
 
 
+def opera_gdelta_notree_arch_kwargs(d, num_layers):
+    """Canonical iso-parameter tree_mode='off' Gated DeltaNet baseline matching
+    OPERA-v11 (P=32 GDelta + Byte Stem + SwiGLU + Peri-LN + DenseStream + V0-lerp,
+    without Fenwick tree or sheaf coboundary; reallocates freed tree params
+    into GDelta heads so parameter count matches OPERA-v11 within < 0.8%).
+    """
+    kw = opera_v11_arch_kwargs(d, num_layers, token_mode=False)
+    kw.update(
+        tree_mode='off',
+        block_mode='clean_split',
+        hmem_nb=max(4, round(43.67 * int(d) / 320)),
+    )
+    return kw
+
+
 def count_params(model):
     return sum(p.numel() for p in model.parameters())

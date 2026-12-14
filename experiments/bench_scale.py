@@ -20,9 +20,10 @@ import torch
 import torch.nn as nn
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-from opera_lm import OperaSpinorFenwickTree, opera_v11_arch_kwargs  # noqa: E402
-from opera_lm.losses import lm_loss, train_lm_loss            # noqa: E402
-from opera_lm.muon import Muon, split_muon_params           # noqa: E402
+from opera_lm import (OperaSpinorFenwickTree, opera_v11_arch_kwargs,
+                      opera_gdelta_notree_arch_kwargs)          # noqa: E402
+from opera_lm.losses import lm_loss, train_lm_loss, mtp_loss    # noqa: E402
+from opera_lm.muon import Muon, split_muon_params               # noqa: E402
 
 DEFAULT_GRID = ['768x2x8', '768x2x32', '1024x2x32', '1024x4x32',
                 '1536x2x32', '1536x4x32', '2048x4x16', '1024x8x32']
@@ -38,8 +39,13 @@ def sync(device):
 
 def bench(d, L, B, device, compile_model, reps, T=1024, variant=''):
     vtoks = (variant or '').strip('_').split('_')
-    is_v11 = ('v11' in vtoks or 'v10tok' in vtoks)
-    if is_v11:
+    is_notree = ('gdnotree' in vtoks)
+    is_v11 = (is_notree or 'v11' in vtoks or 'v10tok' in vtoks)
+    if is_notree:
+        kw = dict(vocab_size=259, d=d, num_layers=L,
+                  **opera_gdelta_notree_arch_kwargs(d, L),
+                  use_metal=(device == 'mps'), use_triton=(device == 'cuda'))
+    elif is_v11:
         kw = dict(vocab_size=259, d=d, num_layers=L,
                   **opera_v11_arch_kwargs(d, L, token_mode=('v10tok' in vtoks)),
                   use_metal=(device == 'mps'), use_triton=(device == 'cuda'))
@@ -52,13 +58,15 @@ def bench(d, L, B, device, compile_model, reps, T=1024, variant=''):
             kw.update(resid_mode='add', resid_init_scale='auto')
     torch.manual_seed(0)
     model = OperaSpinorFenwickTree(**kw).to(device)
-    mtp_heads = (nn.ModuleList([nn.Linear(d, 259, device=device) for _ in range(3)])
-                 if is_v11 else None)
+    mtp_adapters = (nn.ModuleList(
+        [nn.Sequential(nn.RMSNorm(d, eps=1e-6), nn.Linear(d, d, bias=False))
+         for _ in range(3)]).to(device)
+        if is_v11 else None)
     params = sum(p.numel() for p in model.parameters())
-    if mtp_heads is not None:
-        params += sum(p.numel() for p in mtp_heads.parameters())
+    if mtp_adapters is not None:
+        params += sum(p.numel() for p in mtp_adapters.parameters())
     muon_np, adam_np = split_muon_params(model, ('fusion_gate',))
-    adam_p = [p for _, p in adam_np] + (list(mtp_heads.parameters()) if mtp_heads else [])
+    adam_p = [p for _, p in adam_np] + (list(mtp_adapters.parameters()) if mtp_adapters else [])
     opt = Muon([{'params': [p for _, p in muon_np], 'use_muon': True,
                  'lr': 0.02, 'weight_decay': 0.01},
                 {'params': adam_p, 'use_muon': False,
@@ -70,13 +78,15 @@ def bench(d, L, B, device, compile_model, reps, T=1024, variant=''):
 
     def step():
         with torch.autocast(device, dtype=amp, enabled=device != 'cpu'):
-            out = fwd(tok, lens, return_states=is_v11)
-        if is_v11:
-            loss, _, _ = train_lm_loss(out.logits, tok, lens, aux_weight=0.0,
-                                       states=out.states, mtp_heads=mtp_heads,
-                                       mtp_k=4, mtp_weight=0.3)
-        else:
-            loss, _, _ = lm_loss(out.logits, tok, lens)
+            out = fwd(tok, lens, return_states=is_v11, head_last_only=is_v11)
+            if is_v11:
+                loss, _, _ = train_lm_loss(
+                    model, out.states, tok, lens,
+                    aux_weight=0.0, aux_frac=0.25, final_logits=out.logits[0])
+                loss = loss + 0.3 * mtp_loss(
+                    model, mtp_adapters, out.states[-1], tok, lens)
+            else:
+                loss, _, _ = lm_loss(out.logits, tok, lens)
         loss.backward()
         opt.step()
         opt.zero_grad(set_to_none=True)
@@ -99,12 +109,12 @@ def bench(d, L, B, device, compile_model, reps, T=1024, variant=''):
     peak = (torch.cuda.max_memory_allocated() / 2**30 if device == 'cuda'
             else torch.mps.driver_allocated_memory() / 2**30 if device == 'mps'
             else float('nan'))
-    del model, fwd, opt, mtp_heads
+    del model, fwd, opt, mtp_adapters
     if device == 'cuda':
         torch.cuda.empty_cache()
     elif device == 'mps':
         torch.mps.empty_cache()
-    return dict(d=d, L=L, B=B, params=params, ms=ms, tok_s=B * T / ms * 1000,
+    return dict(d=d, L=L, B=B, T=T, params=params, ms=ms, tok_s=B * T / ms * 1000,
                 peak_gib=peak, warmup_s=warm, variant=(variant or 'legacy'))
 
 
@@ -113,13 +123,15 @@ def main():
     p.add_argument('--grid', nargs='+', default=None,
                    help='entries dxLxB')
     p.add_argument('--variant', default='',
-                   help='architecture variant ("" = legacy, "v11" = OPERA-v11)')
+                   help='architecture variant ("" = legacy, "v11", "gdnotree")')
+    p.add_argument('--seq-len', type=int, default=1024, help='sequence length T')
     p.add_argument('--device', default=None)
     p.add_argument('--no-compile', action='store_true')
     p.add_argument('--reps', type=int, default=10)
     p.add_argument('--out', default=None, help='append results as JSON lines')
     args = p.parse_args()
-    grid = args.grid or (V11_DEFAULT_GRID if 'v11' in (args.variant or '').split('_') else DEFAULT_GRID)
+    vtoks = (args.variant or '').strip('_').split('_')
+    grid = args.grid or (V11_DEFAULT_GRID if ('v11' in vtoks or 'gdnotree' in vtoks) else DEFAULT_GRID)
     dev = args.device or ('cuda' if torch.cuda.is_available() else
                           'mps' if torch.backends.mps.is_available() else 'cpu')
     compile_model = dev == 'cuda' and not args.no_compile
@@ -128,11 +140,11 @@ def main():
         _dynamo.config.recompile_limit = 64     # as train(): per-layer graphs
     if dev == 'cuda':
         print(f"GPU: {torch.cuda.get_device_name()}  torch {torch.__version__}")
-    print(f"device {dev}, compile {compile_model}, variant={args.variant or 'legacy'}", flush=True)
+    print(f"device {dev}, compile {compile_model}, T={args.seq_len}, variant={args.variant or 'legacy'}", flush=True)
     for g in grid:
         d, L, B = (int(x) for x in g.split('x'))
         try:
-            r = bench(d, L, B, dev, compile_model, args.reps, variant=args.variant)
+            r = bench(d, L, B, dev, compile_model, args.reps, T=args.seq_len, variant=args.variant)
         except torch.OutOfMemoryError:
             print(f"d{d} L{L} B{B}: OOM", flush=True)
             torch.cuda.empty_cache()
