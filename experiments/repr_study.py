@@ -931,6 +931,10 @@ def main():
     p.add_argument('--milestone-steps', type=int, nargs='*', default=[],
                    help='optional step counts (1-indexed) to snapshot clean '
                         'model weights as opera_milestone_step<K>.pt')
+    p.add_argument('--grad-checkpoint', default=None, choices=['', 'layer', 'level'],
+                   help='activation checkpointing mode')
+    p.add_argument('--accum', type=int, default=None,
+                   help='gradient accumulation micro-steps per optimizer update')
     args = p.parse_args()
 
     if args.device is None:
@@ -1025,6 +1029,14 @@ def main():
             recipe['wsd_decay_frac'] = args.wsd_decay_frac
         if args.milestone_steps:
             recipe['milestone_steps'] = tuple(args.milestone_steps)
+        if args.grad_checkpoint is not None:
+            recipe['grad_checkpoint'] = args.grad_checkpoint
+        if args.accum is not None:
+            recipe['accum'] = args.accum
+        eff_accum = recipe.get('accum', 1)
+        save_every = args.save_every
+        if save_every and eff_accum > 1 and save_every % eff_accum != 0:
+            save_every = ((save_every + eff_accum - 1) // eff_accum) * eff_accum
         rot_mode = recipe.pop('rot_mode', 'free')
         res = train(
             steps=args.steps, batch=args.batch, max_len=T,
@@ -1039,7 +1051,7 @@ def main():
             level_grad_balance=LGB.get(name, 1.0),
             fold_grade=GRADE.get(name),
             packed_data=packed_abs,
-            save_every=args.save_every, resume=args.resume,
+            save_every=save_every, resume=args.resume,
             **recipe)
         mins = (time.time() - t0) / 60
 

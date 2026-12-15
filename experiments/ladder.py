@@ -252,6 +252,10 @@ def run(args):
             cmd += ['--wsd-decay-frac', str(args.wsd_decay_frac)]
         if model == 'opera' and getattr(args, 'milestone_steps', None):
             cmd += ['--milestone-steps'] + [str(s) for s in args.milestone_steps]
+        if model == 'opera' and getattr(args, 'grad_checkpoint', None) is not None:
+            cmd += ['--grad-checkpoint', args.grad_checkpoint]
+        if model == 'opera' and getattr(args, 'accum', None) is not None:
+            cmd += ['--accum', str(args.accum)]
         if args.muon_lr_scale is not None:
             cmd += ['--muon-lr-scale', str(args.muon_lr_scale)]
         if getattr(args, 'max_lr_scale', None) is not None:
@@ -462,6 +466,10 @@ def main():
     p.add_argument('--milestone-steps', type=int, nargs='*', default=[],
                    help='run only (opera): save clean milestone weights at '
                         'these 1-indexed steps (e.g. r=20 mark)')
+    p.add_argument('--grad-checkpoint', default=None, choices=['', 'layer', 'level'],
+                   help='run only (opera): activation checkpointing mode')
+    p.add_argument('--accum', type=int, default=None,
+                   help='run only (opera): gradient accumulation micro-steps')
     p.add_argument('--out', default=None, help='plot path (fit)')
     args = p.parse_args()
     if args.cmd in ('plan', 'run') and not args.pool:

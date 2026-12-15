@@ -37,7 +37,7 @@ def sync(device):
         torch.mps.synchronize()
 
 
-def bench(d, L, B, device, compile_model, reps, T=1024, variant=''):
+def bench(d, L, B, device, compile_model, reps, T=1024, variant='', grad_checkpoint=''):
     vtoks = (variant or '').strip('_').split('_')
     is_notree = ('gdnotree' in vtoks)
     is_v11 = (is_notree or 'v11' in vtoks or 'v10tok' in vtoks)
@@ -56,6 +56,11 @@ def bench(d, L, B, device, compile_model, reps, T=1024, variant=''):
                   use_metal=(device == 'mps'), use_triton=(device == 'cuda'))
         if L > 2:
             kw.update(resid_mode='add', resid_init_scale='auto')
+    if grad_checkpoint:
+        kw['grad_checkpoint'] = grad_checkpoint
+    if compile_model:
+        import torch._dynamo as _dynamo
+        _dynamo.config.recompile_limit = max(64, getattr(_dynamo.config, 'recompile_limit', 8))
     torch.manual_seed(0)
     model = OperaSpinorFenwickTree(**kw).to(device)
     mtp_adapters = (nn.ModuleList(
@@ -110,12 +115,16 @@ def bench(d, L, B, device, compile_model, reps, T=1024, variant=''):
             else torch.mps.driver_allocated_memory() / 2**30 if device == 'mps'
             else float('nan'))
     del model, fwd, opt, mtp_adapters
+    if compile_model:
+        import torch._dynamo as _dynamo
+        _dynamo.reset()
     if device == 'cuda':
         torch.cuda.empty_cache()
     elif device == 'mps':
         torch.mps.empty_cache()
     return dict(d=d, L=L, B=B, T=T, params=params, ms=ms, tok_s=B * T / ms * 1000,
-                peak_gib=peak, warmup_s=warm, variant=(variant or 'legacy'))
+                peak_gib=peak, warmup_s=warm, variant=(variant or 'legacy'),
+                grad_checkpoint=grad_checkpoint)
 
 
 def main():
@@ -124,6 +133,8 @@ def main():
                    help='entries dxLxB')
     p.add_argument('--variant', default='',
                    help='architecture variant ("" = legacy, "v11", "gdnotree")')
+    p.add_argument('--grad-checkpoint', default='', choices=['', 'layer', 'level'],
+                   help='activation checkpointing mode ("layer" for deep/large models)')
     p.add_argument('--seq-len', type=int, default=1024, help='sequence length T')
     p.add_argument('--device', default=None)
     p.add_argument('--no-compile', action='store_true')
@@ -140,11 +151,12 @@ def main():
         _dynamo.config.recompile_limit = 64     # as train(): per-layer graphs
     if dev == 'cuda':
         print(f"GPU: {torch.cuda.get_device_name()}  torch {torch.__version__}")
-    print(f"device {dev}, compile {compile_model}, T={args.seq_len}, variant={args.variant or 'legacy'}", flush=True)
+    print(f"device {dev}, compile {compile_model}, T={args.seq_len}, variant={args.variant or 'legacy'}, ckpt={args.grad_checkpoint or 'off'}", flush=True)
     for g in grid:
         d, L, B = (int(x) for x in g.split('x'))
         try:
-            r = bench(d, L, B, dev, compile_model, args.reps, T=args.seq_len, variant=args.variant)
+            r = bench(d, L, B, dev, compile_model, args.reps, T=args.seq_len,
+                      variant=args.variant, grad_checkpoint=args.grad_checkpoint)
         except torch.OutOfMemoryError:
             print(f"d{d} L{L} B{B}: OOM", flush=True)
             torch.cuda.empty_cache()

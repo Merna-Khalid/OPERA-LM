@@ -117,6 +117,10 @@ def main():
     p.add_argument('--allow-mid-ckpt', action='store_true',
                    help='if source folder has no final .pt, branch from its '
                         'mid-run *_train_ckpt.pt (ideal after a WSD Phase 1)')
+    p.add_argument('--grad-checkpoint', default='', choices=['', 'layer', 'level'],
+                   help='activation checkpointing mode ("layer" cuts deep/2k VRAM)')
+    p.add_argument('--accum', type=int, default=1,
+                   help='gradient accumulation micro-steps per optimizer update')
     args = p.parse_args()
 
     # ---- everything below up to train() is a pre-flight: fail in seconds,
@@ -169,7 +173,9 @@ def main():
                    pool=os.path.abspath(args.pool), init_weights_from=init_from,
                    assistant_only=bool(args.assistant_only),
                    lr_schedule=args.lr_schedule,
-                   wsd_decay_frac=float(args.wsd_decay_frac))
+                   wsd_decay_frac=float(args.wsd_decay_frac),
+                   grad_checkpoint=args.grad_checkpoint,
+                   accum=int(args.accum))
 
     # the plan binds once the run has written a checkpoint; before that a
     # relaunch (e.g. with corrected options) simply re-plans
@@ -240,6 +246,13 @@ def main():
     recipe['muon_lr'] = recipe.get('muon_lr', 0.02) * args.lr_scale
     recipe['lr_schedule'] = args.lr_schedule
     recipe['wsd_decay_frac'] = args.wsd_decay_frac
+    if args.grad_checkpoint:
+        recipe['grad_checkpoint'] = args.grad_checkpoint
+    if args.accum > 1:
+        recipe['accum'] = args.accum
+    save_every = args.save_every
+    if save_every and args.accum > 1 and save_every % args.accum != 0:
+        save_every = ((save_every + args.accum - 1) // args.accum) * args.accum
     if args.device == 'cuda' and os.environ.get('OPERA_TRITON_CUSTOM_OP') == '1':
         # The custom-op path gives rot_free a gradient under torch.compile;
         # the default path (used for pretraining) leaves it frozen. A
@@ -257,7 +270,7 @@ def main():
                 rot_mode='free', data=data, seed=0, out_dir=out_dir, tie=False,
                 packed_data=args.pool, init_weights_from=init_from,
                 max_lr=1e-3 * args.lr_scale, warmup_steps=warmup,
-                save_every=args.save_every, resume=True,
+                save_every=save_every, resume=True,
                 assistant_only_loss=args.assistant_only, **recipe)
     plan['final_ckpt'] = f"opera_v8_0_{res['config'].replace('+', '_')}.pt"
     json.dump(plan, open(plan_path, 'w'), indent=2)

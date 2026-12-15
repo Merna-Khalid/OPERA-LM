@@ -5559,7 +5559,48 @@ def test_flagship_wsd_ckpt_and_minp():
         t_nomp = list(stream_generate(m_tiny, pid, max_new=6, temperature=0.7,
                                       top_p=0.92, min_p=0.0, seed=0))[-1]
         assert isinstance(t_minp, str) and isinstance(t_nomp, str)
-    print("  flagship milestone_steps + mid-ckpt init + min_p decoding PASS")
+
+        # grad_checkpoint='layer' exact gradient parity for v11 (sheaf_seq+v0_lerp+dense) and gdnotree
+        from opera_lm.model import opera_v11_arch_kwargs, opera_gdelta_notree_arch_kwargs
+        from opera_lm.losses import train_lm_loss, mtp_loss
+        tok_g = torch.randint(3, 259, (2, 32))
+        len_g = torch.tensor([32, 24])
+        for vname, kw_fn in (('v11', opera_v11_arch_kwargs),
+                             ('gdnotree', opera_gdelta_notree_arch_kwargs)):
+            kw = kw_fn(128, 3)
+            torch.manual_seed(123)
+            m0 = OperaSpinorFenwickTree(vocab_size=259, d=128, num_layers=3,
+                                        grad_checkpoint='', **kw).train()
+            m1 = OperaSpinorFenwickTree(vocab_size=259, d=128, num_layers=3,
+                                        grad_checkpoint='layer', **kw).train()
+            m1.load_state_dict(m0.state_dict())
+            adap0 = torch.nn.ModuleList([torch.nn.Sequential(
+                torch.nn.RMSNorm(128, eps=1e-6),
+                torch.nn.Linear(128, 128, bias=False)) for _ in range(3)])
+            adap1 = torch.nn.ModuleList([torch.nn.Sequential(
+                torch.nn.RMSNorm(128, eps=1e-6),
+                torch.nn.Linear(128, 128, bias=False)) for _ in range(3)])
+            adap1.load_state_dict(adap0.state_dict())
+            o0 = m0(tok_g, len_g, return_states=True, head_last_only=True)
+            l0, _, _ = train_lm_loss(m0, o0.states, tok_g, len_g, aux_weight=0.0,
+                                     aux_frac=0.25, final_logits=o0.logits[0])
+            l0 = l0 + 0.3 * mtp_loss(m0, adap0, o0.states[-1], tok_g, len_g)
+            l0.backward()
+            o1 = m1(tok_g, len_g, return_states=True, head_last_only=True)
+            l1, _, _ = train_lm_loss(m1, o1.states, tok_g, len_g, aux_weight=0.0,
+                                     aux_frac=0.25, final_logits=o1.logits[0])
+            l1 = l1 + 0.3 * mtp_loss(m1, adap1, o1.states[-1], tok_g, len_g)
+            l1.backward()
+            assert abs(l0.item() - l1.item()) < 1e-6, f"{vname} ckpt loss diff"
+            max_rel = 0.0
+            for (n0, p0), (n1, p1) in zip(m0.named_parameters(), m1.named_parameters()):
+                if p0.grad is None and p1.grad is None:
+                    continue
+                assert p0.grad is not None and p1.grad is not None, f"{vname} grad missing on {n0}"
+                rel = ((p0.grad - p1.grad).norm() / p0.grad.norm().clamp_min(1e-12)).item()
+                max_rel = max(max_rel, rel)
+            assert max_rel < 1e-5, f"{vname} ckpt max_rel={max_rel:.2e}"
+    print("  flagship milestone_steps + mid-ckpt init + min_p + layer-ckpt grad parity PASS")
 
 
 _ARMS = [

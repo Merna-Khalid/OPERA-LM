@@ -1374,10 +1374,12 @@ class OperaSpinorFenwickTree(nn.Module):
         self.hmem_v0_lerp = bool(hmem_v0_lerp)
         self.hmem_v0_rank = int(hmem_v0_rank)
         assert not self.hmem_v0_lerp or (
-            num_layers >= 2 and not grad_checkpoint and hmem_nb > 0
+            num_layers >= 2 and grad_checkpoint in ('', 'layer') and hmem_nb > 0
             and hmem_rule in ('gdelta', 'gdelta_qkv') and self.hmem_v0_rank > 0
             and hmem_lattice is not True)
-        if self.hmem_lattice or self.tree_lattice or self.dense_stream or self.hmem_v0_lerp:
+        if self.dense_stream or self.hmem_v0_lerp:
+            assert num_layers >= 2 and grad_checkpoint in ('', 'layer')
+        if self.hmem_lattice or self.tree_lattice:
             assert num_layers >= 2 and not grad_checkpoint
         if self.hmem_lattice:
             assert (hmem_nb > 0 and hmem_rule in ('gdelta', 'gdelta_qkv')
@@ -3086,7 +3088,8 @@ class OperaSpinorFenwickTree(nn.Module):
             out = self.peri_mem_norm[layer_idx](out)
         return (self.hmem_gain[layer_idx] * out).to(dtype)
 
-    def _hmem_read_gdelta(self, x, layer_idx, x_key=None, lat_state=None):
+    def _hmem_read_gdelta(self, x, layer_idx, x_key=None, lat_state=None,
+                          v0_in=None, return_v0=False):
         """Small-block selective-erase Gated Delta-Rule associative memory."""
         from .hmem_kernel import causal_dwconv, gdelta_core, gdelta_qk_core, gdelta_qkv_core
         H, P = self.hmem_nb, self.hmem_delta_p
@@ -3094,6 +3097,7 @@ class OperaSpinorFenwickTree(nn.Module):
         xk = x if x_key is None else x_key
         kr = self.hmem_k[layer_idx](xk)
         vr = self.hmem_v[layer_idx](x)
+        v0_out = None
         if self.hmem_rule == 'gdelta_qkv':
             qr = self.hmem_q[layer_idx](x)
             if self.hmem_conv:
@@ -3103,13 +3107,19 @@ class OperaSpinorFenwickTree(nn.Module):
             q = F.normalize(F.silu(qr.float()).reshape(*x.shape[:-1], H, P), dim=-1)
             k = F.normalize(F.silu(kr.float()).reshape(*x.shape[:-1], H, P), dim=-1)
             v = vr.float().reshape(*x.shape[:-1], H, P)
-            if self.hmem_v0_lerp and lat_state is not None:
+            if self.hmem_v0_lerp and (lat_state is not None or v0_in is not None or return_v0):
                 if layer_idx == 0:
-                    lat_state['v0'] = v
+                    if return_v0:
+                        v0_out = v
+                    elif lat_state is not None:
+                        lat_state['v0'] = v
                 else:
-                    g_v0 = torch.sigmoid(self.hmem_v0_gate_up[layer_idx - 1](
-                        self.hmem_v0_gate_down[layer_idx - 1](x)).float())
-                    v = v + g_v0.unsqueeze(-1) * (lat_state['v0'] - v)
+                    v0_ref = (v0_in if v0_in is not None
+                              else (lat_state['v0'] if lat_state is not None else None))
+                    if v0_ref is not None:
+                        g_v0 = torch.sigmoid(self.hmem_v0_gate_up[layer_idx - 1](
+                            self.hmem_v0_gate_down[layer_idx - 1](x)).float())
+                        v = v + g_v0.unsqueeze(-1) * (v0_ref - v)
             if self.hmem_decay != 'none':
                 a = self._hmem_lambda(x, layer_idx).float()
                 if self.hmem_kda_decay:
@@ -3121,7 +3131,8 @@ class OperaSpinorFenwickTree(nn.Module):
             bt = (self.hmem_delta_beta_max
                   * torch.sigmoid(self.hmem_beta_gate[layer_idx](x).float()))
             r = gdelta_qkv_core(k, q, v, a, bt)
-            return self._hmem_out(r, layer_idx, x.dtype, x_gate=x)
+            out = self._hmem_out(r, layer_idx, x.dtype, x_gate=x)
+            return (out, v0_out) if return_v0 else out
         if self.hmem_conv:
             yc = causal_dwconv(torch.cat([kr, vr], dim=-1),
                                self.hmem_conv_w[layer_idx])
@@ -3135,13 +3146,19 @@ class OperaSpinorFenwickTree(nn.Module):
                                 self.hmem_lat_wrk[layer_idx - 1].float())
             kr_f = kr_f + self.hmem_lat_rk_gate[layer_idx - 1].float()[..., None] * rk_d
             v = v + self.hmem_lat_v0_gate[layer_idx - 1].float()[..., None] * lat_state['l0'][1]
-        if self.hmem_v0_lerp and lat_state is not None:
+        if self.hmem_v0_lerp and (lat_state is not None or v0_in is not None or return_v0):
             if layer_idx == 0:
-                lat_state['v0'] = v
+                if return_v0:
+                    v0_out = v
+                elif lat_state is not None:
+                    lat_state['v0'] = v
             else:
-                g_v0 = torch.sigmoid(self.hmem_v0_gate_up[layer_idx - 1](
-                    self.hmem_v0_gate_down[layer_idx - 1](x)).float())
-                v = v + g_v0.unsqueeze(-1) * (lat_state['v0'] - v)
+                v0_ref = (v0_in if v0_in is not None
+                          else (lat_state['v0'] if lat_state is not None else None))
+                if v0_ref is not None:
+                    g_v0 = torch.sigmoid(self.hmem_v0_gate_up[layer_idx - 1](
+                        self.hmem_v0_gate_down[layer_idx - 1](x)).float())
+                    v = v + g_v0.unsqueeze(-1) * (v0_ref - v)
         k = F.normalize(kr_f, dim=-1)
         if self.hmem_decay != 'none':
             a = self._hmem_lambda(x, layer_idx).float()
@@ -3179,14 +3196,18 @@ class OperaSpinorFenwickTree(nn.Module):
                 r = r + self.hmem_lat_hop_gate[layer_idx - 1].float()[..., None] * r_hop
             if self.hmem_lattice is True:
                 lat_state['prev_r'] = r
-        return self._hmem_out(r, layer_idx, x.dtype, x_gate=x)
+        out = self._hmem_out(r, layer_idx, x.dtype, x_gate=x)
+        return (out, v0_out) if return_v0 else out
 
-    def _hmem_read(self, x, layer_idx, x_key=None, lat_state=None):
+    def _hmem_read(self, x, layer_idx, x_key=None, lat_state=None,
+                   v0_in=None, return_v0=False):
         """Quaternion holographic memory over the whole sequence, causal.
         x: [B, T, d_model]. M_t = sum_{i<=t} w_i key_{i-1} (x) value_i;
         read r_t = conj(key_t) (x) M_t. fp32 inside (running sums)."""
         if self.hmem_rule in ('gdelta', 'gdelta_qkv'):
-            return self._hmem_read_gdelta(x, layer_idx, x_key=x_key, lat_state=lat_state)
+            return self._hmem_read_gdelta(x, layer_idx, x_key=x_key,
+                                          lat_state=lat_state, v0_in=v0_in,
+                                          return_v0=return_v0)
         if self.hmem_rule in ('yaad_l2', 'yaad_huber'):
             return self._hmem_read_yaad(x, layer_idx, x_key=x_key)
         if self.hmem_chain:
@@ -4717,7 +4738,8 @@ class OperaSpinorFenwickTree(nn.Module):
         per_layer_levels = []
         per_layer_energies = []
 
-        def _layer_body(current, layer_idx, T, prev_levels=None, lat_state=None):
+        def _layer_body(current, layer_idx, T, prev_levels=None, lat_state=None,
+                        v0_in=None, return_v0=False):
             # Tree input: the stream itself (incumbent), pre-normed
             # (resid_mode='add'), then lifted to tree width (state_mult).
             x = current
@@ -4758,22 +4780,33 @@ class OperaSpinorFenwickTree(nn.Module):
                         + self.sheaf_cob[layer_idx](x - prev_prefix))
                 x_frame = current + frame_u
                 u_mem = self.hmem_frame_norm[layer_idx](x_frame)
-                mem_out = self._hmem_read(u_mem, layer_idx, lat_state=lat_state)
-                mem_u = self.peri_mix_norm[layer_idx](mem_out)
+                mem_res = self._hmem_read(u_mem, layer_idx, lat_state=lat_state,
+                                          v0_in=v0_in, return_v0=return_v0)
+                if return_v0:
+                    mem_out, v0_out = mem_res
+                    mem_u = self.peri_mix_norm[layer_idx](mem_out)
+                    return (frame_u, mem_u, v0_out), levels, locks, energies
+                mem_u = self.peri_mix_norm[layer_idx](mem_res)
                 return (frame_u, mem_u), levels, locks, energies
             x_hmem = x if self.hmem_in_norm else current
             if self.hmem_tree_cond:
                 x_hmem = x_hmem + (
                     self.hmem_tree_gate[layer_idx].to(x_hmem.dtype)
                     * self.hmem_tree_norm[layer_idx](prefix))
+            v0_out = None
             if self.hmem_nb:
                 if self.hmem_cms is not None:
                     mem_out = self._hmem_read_cms(
                         x_hmem, prefix, levels, layer_idx)
                 else:
                     x_key = prefix if self.hmem_key_src == 'prefix' else None
-                    mem_out = self._hmem_read(
-                        x_hmem, layer_idx, x_key=x_key, lat_state=lat_state)
+                    mem_res = self._hmem_read(
+                        x_hmem, layer_idx, x_key=x_key, lat_state=lat_state,
+                        v0_in=v0_in, return_v0=return_v0)
+                    if return_v0:
+                        mem_out, v0_out = mem_res
+                    else:
+                        mem_out = mem_res
             else:
                 mem_out = None
             if self.block_mode == 'clean_split':
@@ -4788,12 +4821,12 @@ class OperaSpinorFenwickTree(nn.Module):
                     out_mix = out_mix + self._ctx_trace(current, layer_idx)
                 if self.peri_ln:
                     out_mix = self.peri_mix_norm[layer_idx](out_mix)
-                return out_mix, levels, locks, energies
+                return ((out_mix, v0_out) if return_v0 else out_mix), levels, locks, energies
             if mem_out is not None:
                 prefix = prefix + mem_out
             if self.ctx_trace_g is not None:
                 prefix = prefix + self._ctx_trace(current, layer_idx)
-            return prefix, levels, locks, energies
+            return ((prefix, v0_out) if return_v0 else prefix), levels, locks, energies
 
         if self.chunk_mode != 'none':
             x_enc = self._run_b_enc(states)
@@ -4852,6 +4885,7 @@ class OperaSpinorFenwickTree(nn.Module):
         lat_state = {} if (self.hmem_lattice or self.hmem_v0_lerp) else None
         prev_tree_levels = None
         stream_hist = [current] if self.dense_stream else None
+        v0_ckpt = None
         for layer_idx in range(self.num_layers):
             if self.dense_stream and layer_idx > 0:
                 raw_ds = self.dense_alpha[layer_idx - 1].float()
@@ -4865,9 +4899,25 @@ class OperaSpinorFenwickTree(nn.Module):
                 from torch.utils.checkpoint import checkpoint
                 assert not (return_tree or return_levels or return_energy), \
                     "--checkpoint layer is incompatible with tree/level/energy outputs"
-                prefix = checkpoint(
-                    lambda c, li=layer_idx: _layer_body(c, li, T_main)[0],
-                    current, use_reentrant=False)
+                if self.hmem_v0_lerp:
+                    if layer_idx == 0:
+                        out0 = checkpoint(
+                            lambda c, li=layer_idx: _layer_body(
+                                c, li, T_main, return_v0=True)[0],
+                            current, use_reentrant=False)
+                        if self.block_mode == 'sheaf_seq':
+                            prefix, v0_ckpt = (out0[0], out0[1]), out0[2]
+                        else:
+                            prefix, v0_ckpt = out0[0], out0[1]
+                    else:
+                        prefix = checkpoint(
+                            lambda c, v0, li=layer_idx: _layer_body(
+                                c, li, T_main, v0_in=v0)[0],
+                            current, v0_ckpt, use_reentrant=False)
+                else:
+                    prefix = checkpoint(
+                        lambda c, li=layer_idx: _layer_body(c, li, T_main)[0],
+                        current, use_reentrant=False)
                 levels = locks = energies = None
             else:
                 prefix, levels, locks, energies = _layer_body(
