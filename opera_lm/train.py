@@ -1117,6 +1117,7 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
     # to happen after this block so a broadcast would pick it up). Each
     # rank's GpuBatchSource stream is per-rank (seed + rank), so it is
     # saved/restored from its OWN separate rank-tagged file instead.
+    import glob as _glob
     import hashlib
     tag_us = tag.replace('+', '_')
     ckpt_stem = (f'opera_v8_0_{tag_us}' if len(tag_us) <= 190
@@ -1125,11 +1126,36 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
     rank_ckpt = (train_ckpt.replace('_train_ckpt.pt', f'_train_ckpt_rank{rank}.pt')
                  if ddp else None)
     start_step = 0
-    if resume and os.path.exists(train_ckpt):
-        # weights_only=False: the checkpoint stores RNG states (numpy
-        # objects) and is self-produced/trusted. Required on torch >= 2.6
-        # where weights_only defaults to True.
-        st = torch.load(train_ckpt, map_location=torch_device, weights_only=False)
+    _EXEC_TOKENS = {'ckpt-layer', 'ckpt-level', 'metal', 'triton'}
+    def _canon_tag(t):
+        return '+'.join(tok for tok in str(t).split('+')
+                        if tok and tok not in _EXEC_TOKENS)
+    chosen_ckpt = None
+    best_st = None
+    if resume:
+        cands = []
+        if os.path.exists(train_ckpt):
+            cands.append(train_ckpt)
+        for p in sorted(_glob.glob(os.path.join(out_dir, '*_train_ckpt.pt'))):
+            if p not in cands:
+                cands.append(p)
+        my_canon = _canon_tag(tag)
+        best_step = -1
+        for cp in cands:
+            try:
+                st_c = torch.load(cp, map_location='cpu', weights_only=False)
+            except Exception:
+                continue
+            if not isinstance(st_c, dict) or 'model' not in st_c or 'step' not in st_c:
+                continue
+            if cp != train_ckpt and _canon_tag(st_c.get('tag', '')) != my_canon:
+                continue
+            if int(st_c['step']) > best_step:
+                best_step = int(st_c['step'])
+                best_st = st_c
+                chosen_ckpt = cp
+    if best_st is not None:
+        st = best_st
         model.load_state_dict(st['model'])
         opt.load_state_dict(st['opt'])
         start_step = st['step'] + 1
@@ -1140,12 +1166,15 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
             torch.cuda.set_rng_state(st['cuda_rng'].cpu())
         if not ddp and batch_source is not None and st.get('gpu_rng') is not None:
             batch_source.load_state_dict(st['gpu_rng'])
+        del best_st, st
         if is_main:
-            print(f"  RESUMED from {train_ckpt} at step {start_step}", flush=True)
-    if ddp and batch_source is not None and rank_ckpt and os.path.exists(rank_ckpt):
-        rst = torch.load(rank_ckpt, map_location=torch_device, weights_only=False)
+            print(f"  RESUMED from {chosen_ckpt} at step {start_step}", flush=True)
+    chosen_rank_ckpt = (chosen_ckpt.replace('_train_ckpt.pt', f'_train_ckpt_rank{rank}.pt')
+                        if (ddp and chosen_ckpt) else rank_ckpt)
+    if ddp and batch_source is not None and chosen_rank_ckpt and os.path.exists(chosen_rank_ckpt):
+        rst = torch.load(chosen_rank_ckpt, map_location=torch_device, weights_only=False)
         batch_source.load_state_dict(rst['gpu_rng'])
-        print(f"  rank {rank}: resumed its batch-source stream from {rank_ckpt}", flush=True)
+        print(f"  rank {rank}: resumed its batch-source stream from {chosen_rank_ckpt}", flush=True)
 
     # Eval/inspection always run against the raw model, never the DDP
     # wrapper (no backward is ever called during eval, so no DDP sync
