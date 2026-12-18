@@ -374,6 +374,7 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
           fold_rotors='shared', fold_scale=False,
           norm_mode='layer', act_mode='tanh', node_residual=False,
           tree_drop=0.0, grad_checkpoint='', use_metal=False, use_triton=False,
+          use_triton_v3=False,
           use_amp=True, use_foreach=True, rot_mode='so3', seed=42,
           data_mode='sentences', docs_limit=100000, out_dir='.',
           save_every=0, resume=False,
@@ -488,7 +489,10 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
     if tree_drop > 0: tag.append(f'tdrop{tree_drop}')
     if grad_checkpoint: tag.append(f'ckpt-{grad_checkpoint}')
     if use_metal: tag.append('metal')
-    if use_triton: tag.append('triton')
+    if use_triton_v3:
+        tag.append('triton3')
+    elif use_triton:
+        tag.append('triton')
     if use_amp: tag.append('amp')
     if use_foreach: tag.append('foreach')
     if compile_mode != 'off': tag.append(f'cmp-{compile_mode}')
@@ -695,6 +699,7 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
                                    tree_drop=tree_drop,
                                    grad_checkpoint=grad_checkpoint,
                                    use_metal=use_metal, use_triton=use_triton,
+                                   use_triton_v3=use_triton_v3,
                                    rot_mode=rot_mode, oam_k=oam_k,
                                    oam_charges=oam_charges, oam_phi=oam_phi,
                                    oam_shared_gate=oam_shared_gate,
@@ -1126,7 +1131,7 @@ def train(steps, batch, max_len, vocab_size, d, nb, num_layers, eval_max_len,
     rank_ckpt = (train_ckpt.replace('_train_ckpt.pt', f'_train_ckpt_rank{rank}.pt')
                  if ddp else None)
     start_step = 0
-    _EXEC_TOKENS = {'ckpt-layer', 'ckpt-level', 'metal', 'triton'}
+    _EXEC_TOKENS = {'ckpt-layer', 'ckpt-level', 'metal', 'triton', 'triton3'}
     def _canon_tag(t):
         return '+'.join(tok for tok in str(t).split('+')
                         if tok and tok not in _EXEC_TOKENS)

@@ -575,7 +575,7 @@ class OperaSpinorFenwickTree(nn.Module):
                  fold_mode='left', fold_rotors='shared', fold_scale=False,
                  norm_mode='layer', act_mode='tanh', node_residual=False,
                  tree_drop=0.0, grad_checkpoint='', use_metal=False,
-                 use_triton=False,
+                 use_triton=False, use_triton_v3=False,
                  rot_mode='so3', oam_k=4, oam_charges='auto',
                  oam_phi=0.7853981633974483, oam_shared_gate=False,
                  oam_combine='compose', oam_pair='seq', rack_exitnorm=False,
@@ -614,6 +614,9 @@ class OperaSpinorFenwickTree(nn.Module):
                  codec_layers=1, codec_rule='gdelta_qkv',
                  peri_cob_norm=False, byte_stem_dim=0):
         super().__init__()
+        self.use_triton_v3 = bool(use_triton_v3)
+        if self.use_triton_v3:
+            use_triton = True
         assert d == 4 * nb, f"d must equal 4*nb (got d={d}, nb={nb})"
         # STREAM / TREE-WIDTH ARMS (architecture review 2026-09-24; draft
         # prereg docs/OPERA_Stream_prereg.md). All defaults reproduce the
@@ -911,6 +914,8 @@ class OperaSpinorFenwickTree(nn.Module):
         self.grad_checkpoint = grad_checkpoint
         self.use_metal = use_metal
         self.use_triton = use_triton
+        if self.use_triton_v3:
+            assert not use_metal, "--triton-v3 cannot be combined with --metal"
         if use_metal:
             # FusedNode.backward recomputes fv from the saved inputs
             # (metal_kernel.py) rather than recovering it via R_O^{-1},
@@ -2718,6 +2723,22 @@ class OperaSpinorFenwickTree(nn.Module):
                                        R_L, R_R, R_O, gate_bias,
                                        gate_scale, level_idx, fold)
 
+    def _can_use_triton_v3_node(self):
+        return (self.use_triton_v3 and self.lock_mode == 'none'
+                and self.trim_fusion_gate and not self.state_tie
+                and self.product_scale == 'none' and self.node_mix_up is None
+                and self.res_logit is None
+                and not getattr(self, '_need_locks', False)
+                and not getattr(self, '_need_energy', False))
+
+    def _norm_params_v3(self, layer_idx, device):
+        if self.norm_mode == 'layer':
+            ln = self.comp_norm[layer_idx]
+            return ln.weight, ln.bias, 0, (self.act_mode == 'tanh'), float(ln.eps)
+        bg = self.block_gain[layer_idx]
+        nm_id = 1 if self.norm_mode == 'rms' else 2
+        return bg, bg.new_zeros(bg.shape), nm_id, (self.act_mode == 'tanh'), 1e-6
+
     @staticmethod
     def _product_balance(s0, v0, s1, v1):
         """1 / sqrt(|p0| |p1|) per block for children p = (s, v): the
@@ -2740,6 +2761,20 @@ class OperaSpinorFenwickTree(nn.Module):
 
         hl = h_left.reshape(N, nb, 4)
         hr = h_right.reshape(N, nb, 4)
+        if self._can_use_triton_v3_node():
+            W = gmod.weight
+            if self.lc_U is not None and isinstance(level_idx, int):
+                W = W + self._level_delta(layer_idx, level_idx, W)
+            W = _maybe_capture_w(W, layer_idx, level_idx, gname)
+            b = gb
+            g_logits = (F.linear(h_left, W[:, :self.d]) +
+                        F.linear(h_right, W[:, self.d:]) + b).reshape(N, 2, self.nb)
+            from .triton_kernel import fused_node_norm_act_triton_v3
+            nw, nb_bias, nm_id, act_on, eps = self._norm_params_v3(layer_idx, h_left.device)
+            parent = fused_node_norm_act_triton_v3(
+                hl, hr, R_L, R_R, R_O, g_logits, nw, nb_bias, nm_id, act_on, eps)
+            z = torch.zeros(N, 1, device=h_left.device)
+            return parent, z, z
         if (self.use_metal or self.use_triton) and self.lock_mode == 'none':
             # KERNEL V2: entire node pre-norm in ONE kernel (rotations +
             # geometric product + gated combine + output rotation).
@@ -3182,7 +3217,7 @@ class OperaSpinorFenwickTree(nn.Module):
             q = F.normalize(qr, dim=-1)
             r = gdelta_qk_core(k, q, v, a, bt)
         else:
-            r = gdelta_core(k, v, a, bt)
+            r = gdelta_core(k, v, a, bt, use_triton_v3=self.use_triton_v3)
         if self.hmem_lattice and lat_state is not None:
             if layer_idx == 0:
                 lat_state['l0'] = (k, v, a, bt)
@@ -3593,26 +3628,42 @@ class OperaSpinorFenwickTree(nn.Module):
         while current.shape[1] >= 2:
             n = current.shape[1]
             m = n // 2
-            left = current[:, 0:2 * m:2, :]
-            right = current[:, 1:2 * m:2, :]
             N = B * m
             lvl_i += 1
             # Level lvl_i's share of dL/dW is scaled by beta**lvl_i.
             gs = (beta ** lvl_i) / _z
-            if _LEVEL_CAPTURE is not None:
-                # input-RMS EMA per level: the statistic the DERIVED
-                # LO-Muon weighting (w_l ~ 1/x_l) normalizes by. The
-                # compose inputs are the (left, right) halves.
-                r = (left.detach().square().mean().sqrt()
-                     + right.detach().square().mean().sqrt()).item() / 2
-                prev = _LEVEL_CAPTURE['rms'].get(lvl_i)
-                _LEVEL_CAPTURE['rms'][lvl_i] = (
-                    r if prev is None else 0.9 * prev + 0.1 * r)
-            rl, rr, ro = (grad_scale(R_L, gs), grad_scale(R_R, gs),
-                          grad_scale(R_O, gs))
-            parent, lock, energy = self._compose(
-                left.reshape(N, d), right.reshape(N, d), layer_idx,
-                rl, rr, ro, gate_scale=gs, level_idx=lvl_i)
+            if (self._can_use_triton_v3_node() and self.lc_U is None
+                    and _LEVEL_CAPTURE is None and gs == 1.0
+                    and self.grad_checkpoint != 'level'):
+                even = current[:, :2 * m, :]
+                if not even.is_contiguous():
+                    even = even.contiguous()
+                pair_2d = even.reshape(N, 2 * d)
+                gmod = self.fusion_gate[layer_idx]
+                g_logits = F.linear(pair_2d, gmod.weight, gmod.bias).reshape(N, 2, self.nb)
+                from .triton_kernel import fused_node_norm_act_pair_triton_v3
+                nw, nb_bias, nm_id, act_on, eps = self._norm_params_v3(layer_idx, states.device)
+                parent = fused_node_norm_act_pair_triton_v3(
+                    pair_2d, R_L, R_R, R_O, g_logits, nw, nb_bias, nm_id, act_on, eps)
+                lock = torch.zeros(N, 1, device=states.device)
+                energy = torch.zeros(N, 1, device=states.device)
+            else:
+                left = current[:, 0:2 * m:2, :]
+                right = current[:, 1:2 * m:2, :]
+                if _LEVEL_CAPTURE is not None:
+                    # input-RMS EMA per level: the statistic the DERIVED
+                    # LO-Muon weighting (w_l ~ 1/x_l) normalizes by. The
+                    # compose inputs are the (left, right) halves.
+                    r = (left.detach().square().mean().sqrt()
+                         + right.detach().square().mean().sqrt()).item() / 2
+                    prev = _LEVEL_CAPTURE['rms'].get(lvl_i)
+                    _LEVEL_CAPTURE['rms'][lvl_i] = (
+                        r if prev is None else 0.9 * prev + 0.1 * r)
+                rl, rr, ro = (grad_scale(R_L, gs), grad_scale(R_R, gs),
+                              grad_scale(R_O, gs))
+                parent, lock, energy = self._compose(
+                    left.reshape(N, d), right.reshape(N, d), layer_idx,
+                    rl, rr, ro, gate_scale=gs, level_idx=lvl_i)
             if self.homeo_mode == 'on':
                 # spinor homeostasis: relax the new parents toward the
                 # level's anchor (level 1 = span-2 nodes; leaves untouched)
@@ -3733,6 +3784,13 @@ class OperaSpinorFenwickTree(nn.Module):
         # Dedicated fold rotors if enabled; otherwise the tree's.
         if self.quat_fold is not None:
             R_L, R_R, R_O = self.get_rotations(layer_idx, fold=True)
+
+        if (self.use_triton_v3 and self.fold_mode == 'left'
+                and self.fold_impl == 'downsweep' and _LEVEL_CAPTURE is None
+                and self.fold_theta is None and self.fold_adapt_w is None
+                and self.fold_join_gain is None and self.fenwick_attn_heads == 0
+                and not self.fenwick_loglin):
+            return self._downsweep_fold(levels, T, layer_idx, R_L, R_R, R_O)
 
         level_offsets = []
         off = 0

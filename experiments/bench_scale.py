@@ -37,7 +37,7 @@ def sync(device):
         torch.mps.synchronize()
 
 
-def bench(d, L, B, device, compile_model, reps, T=1024, variant='', grad_checkpoint=''):
+def bench(d, L, B, device, compile_model, reps, T=1024, variant='', grad_checkpoint='', use_triton_v3=False):
     vtoks = (variant or '').strip('_').split('_')
     is_notree = ('gdnotree' in vtoks)
     is_v11 = (is_notree or 'v11' in vtoks or 'v10tok' in vtoks)
@@ -58,6 +58,8 @@ def bench(d, L, B, device, compile_model, reps, T=1024, variant='', grad_checkpo
             kw.update(resid_mode='add', resid_init_scale='auto')
     if grad_checkpoint:
         kw['grad_checkpoint'] = grad_checkpoint
+    if use_triton_v3:
+        kw['use_triton_v3'] = True
     if compile_model:
         import torch._dynamo as _dynamo
         _dynamo.config.recompile_limit = max(64, getattr(_dynamo.config, 'recompile_limit', 8))
@@ -124,7 +126,7 @@ def bench(d, L, B, device, compile_model, reps, T=1024, variant='', grad_checkpo
         torch.mps.empty_cache()
     return dict(d=d, L=L, B=B, T=T, params=params, ms=ms, tok_s=B * T / ms * 1000,
                 peak_gib=peak, warmup_s=warm, variant=(variant or 'legacy'),
-                grad_checkpoint=grad_checkpoint)
+                grad_checkpoint=grad_checkpoint, use_triton_v3=bool(use_triton_v3))
 
 
 def main():
@@ -139,6 +141,10 @@ def main():
     p.add_argument('--device', default=None)
     p.add_argument('--no-compile', action='store_true')
     p.add_argument('--reps', type=int, default=10)
+    p.add_argument('--triton-v3', action='store_true',
+                   help='benchmark Flash-OPERA (use_triton_v3=True)')
+    p.add_argument('--compare-v3', action='store_true',
+                   help='run v2 and Flash-OPERA v3 back-to-back and print speedup')
     p.add_argument('--out', default=None, help='append results as JSON lines')
     args = p.parse_args()
     vtoks = (args.variant or '').strip('_').split('_')
@@ -151,23 +157,37 @@ def main():
         _dynamo.config.recompile_limit = 64     # as train(): per-layer graphs
     if dev == 'cuda':
         print(f"GPU: {torch.cuda.get_device_name()}  torch {torch.__version__}")
-    print(f"device {dev}, compile {compile_model}, T={args.seq_len}, variant={args.variant or 'legacy'}, ckpt={args.grad_checkpoint or 'off'}", flush=True)
+    mode_lbl = ('compare(v2 vs v3)' if args.compare_v3 else ('v3' if args.triton_v3 else 'v2'))
+    print(f"device {dev}, compile {compile_model}, T={args.seq_len}, variant={args.variant or 'legacy'}, "
+          f"ckpt={args.grad_checkpoint or 'off'}, kernels={mode_lbl}", flush=True)
     for g in grid:
         d, L, B = (int(x) for x in g.split('x'))
-        try:
-            r = bench(d, L, B, dev, compile_model, args.reps, T=args.seq_len,
-                      variant=args.variant, grad_checkpoint=args.grad_checkpoint)
-        except torch.OutOfMemoryError:
-            print(f"d{d} L{L} B{B}: OOM", flush=True)
-            torch.cuda.empty_cache()
-            continue
-        print(f"d{d:5d} L{L} B{B:3d}  params {r['params'] / 1e6:6.1f}M  "
-              f"step {r['ms']:7.0f} ms  {r['tok_s'] / 1e3:7.1f}k tok/s  "
-              f"peak {r['peak_gib']:5.1f} GiB  (warmup {r['warmup_s']:.0f}s)",
-              flush=True)
-        if args.out:
-            with open(args.out, 'a') as f:
-                f.write(json.dumps(r) + '\n')
+        modes = [False, True] if args.compare_v3 else [bool(args.triton_v3)]
+        res_pair = []
+        for v3 in modes:
+            try:
+                r = bench(d, L, B, dev, compile_model, args.reps, T=args.seq_len,
+                          variant=args.variant, grad_checkpoint=args.grad_checkpoint,
+                          use_triton_v3=v3)
+            except torch.OutOfMemoryError:
+                print(f"d{d} L{L} B{B} (v3={v3}): OOM", flush=True)
+                torch.cuda.empty_cache()
+                continue
+            res_pair.append(r)
+            tag_k = 'v3' if v3 else 'v2'
+            print(f"[{tag_k}] d{d:5d} L{L} B{B:3d}  params {r['params'] / 1e6:6.1f}M  "
+                  f"step {r['ms']:7.0f} ms  {r['tok_s'] / 1e3:7.1f}k tok/s  "
+                  f"peak {r['peak_gib']:5.1f} GiB  (warmup {r['warmup_s']:.0f}s)",
+                  flush=True)
+            if args.out:
+                with open(args.out, 'a') as f:
+                    f.write(json.dumps(r) + '\n')
+        if args.compare_v3 and len(res_pair) == 2:
+            r2, r3 = res_pair
+            spd = r2['ms'] / max(r3['ms'], 1e-6)
+            dvram = r2['peak_gib'] - r3['peak_gib']
+            print(f"  => d{d} L{L} B{B}: Flash-OPERA v3 speedup = {spd:.2f}x ({r2['ms']:.0f} -> {r3['ms']:.0f} ms), "
+                  f"VRAM saved = {dvram:+.1f} GiB", flush=True)
 
 
 if __name__ == '__main__':

@@ -33,6 +33,8 @@ def main():
     p.add_argument('--layers', type=int, default=None)
     p.add_argument('--variant', default='',
                    help='architecture variant ("" = legacy L=2/L=4, "v11", "gdnotree")')
+    p.add_argument('--triton-v3', action='store_true',
+                   help='use Flash-OPERA register-fused Triton v3 kernels')
     args = p.parse_args()
     dev = args.device
     vtoks = (args.variant or '').strip('_').split('_')
@@ -58,7 +60,8 @@ def main():
             kw.update(resid_mode='add', resid_init_scale='auto')
     torch.manual_seed(0)
     ref = OperaSpinorFenwickTree(**kw)
-    fast = OperaSpinorFenwickTree(use_metal=(dev == 'mps'), use_triton=(dev == 'cuda'), **kw)
+    fast = OperaSpinorFenwickTree(use_metal=(dev == 'mps'), use_triton=(dev == 'cuda'),
+                                  use_triton_v3=args.triton_v3, **kw)
     fast.load_state_dict(ref.state_dict())
     fast.to(dev)
     g = torch.Generator().manual_seed(1)

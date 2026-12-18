@@ -5603,6 +5603,48 @@ def test_flagship_wsd_ckpt_and_minp():
     print("  flagship milestone_steps + mid-ckpt init + min_p + layer-ckpt grad parity PASS")
 
 
+def test_flash_opera_triton_v3():
+    """Verify Flash-OPERA (use_triton_v3=True) forward and all parameter grads
+    match baseline use_triton_v3=False across norm_mode ('layer','rms','blockrms'),
+    non-power-of-two sequence lengths (T=73), and grad_checkpoint='layer'."""
+    from opera_lm.model import opera_v11_arch_kwargs
+    for nm in ('layer', 'rms', 'blockrms'):
+        for ckpt_m in ('', 'layer'):
+            kw = dict(vocab_size=259, d=64, num_layers=3, **opera_v11_arch_kwargs(64, 3))
+            kw.update(norm_mode=nm, grad_checkpoint=ckpt_m)
+            torch.manual_seed(11 + len(nm))
+            m_ref = OperaSpinorFenwickTree(use_triton_v3=False, **kw)
+            m_v3 = OperaSpinorFenwickTree(use_triton_v3=True, **kw)
+            m_v3.load_state_dict(m_ref.state_dict())
+            assert [k for k in m_ref.state_dict()] == [k for k in m_v3.state_dict()]
+
+            g = torch.Generator().manual_seed(23)
+            tok = torch.randint(3, 259, (2, 73), generator=g)
+            lens = torch.tensor([73, 51])
+
+            m_ref.zero_grad(set_to_none=True)
+            l_ref, _, _ = lm_loss(m_ref(tok, lens).logits, tok, lens)
+            l_ref.backward()
+
+            m_v3.zero_grad(set_to_none=True)
+            l_v3, _, _ = lm_loss(m_v3(tok, lens).logits, tok, lens)
+            l_v3.backward()
+
+            dl = abs(l_v3.item() - l_ref.item())
+            assert dl < 1e-5, f"Flash-OPERA v3 loss mismatch (nm={nm}, ckpt={ckpt_m}): {dl}"
+            max_rel = 0.0
+            for (n0, p0), (n1, p1) in zip(m_ref.named_parameters(), m_v3.named_parameters()):
+                assert n0 == n1
+                if p0.grad is None:
+                    assert p1.grad is None or p1.grad.norm().item() == 0.0, f"extra grad on {n1}"
+                    continue
+                assert p1.grad is not None, f"missing grad on {n1} (nm={nm}, ckpt={ckpt_m})"
+                rel = ((p0.grad - p1.grad).norm() / p0.grad.norm().clamp_min(1e-12)).item()
+                max_rel = max(max_rel, rel)
+            assert max_rel < 1e-4, f"Flash-OPERA v3 grad mismatch (nm={nm}, ckpt={ckpt_m}): {max_rel:.2e}"
+    print("  Flash-OPERA use_triton_v3 fwd/bwd parity PASS")
+
+
 _ARMS = [
     test_scan_fold,
     test_spine_readout,
@@ -5679,6 +5721,7 @@ _ARMS = [
     test_v10_and_stage5b,
     test_v11_ablations,
     test_flagship_wsd_ckpt_and_minp,
+    test_flash_opera_triton_v3,
 ]
 
 

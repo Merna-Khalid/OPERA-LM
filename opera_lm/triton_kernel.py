@@ -670,6 +670,1072 @@ def _gdelta_bwd_impl(k, v, a, bt, Sck, gr):
     return _gdelta_bwd_cpu(k, v, a, bt, Sck, gr)
 
 
+# ===========================================================================
+# Flash-OPERA (v3) Kernels:
+#   1. gdelta_triton_v3: Chunk-32 WY representation using tl.dot tiles, 5-stage
+#      block-doubling inversion (I + A)^{-1}, zero Sbuf HBM traffic, and halved
+#      Sck checkpoints (CKPT=32).
+#   2. fused_node_norm_act(_pair)_triton_v3: Fuses sigmoid gate, rot_free node
+#      combine (trim_fusion_gate), LayerNorm/RMSNorm/BlockRMS, and overflow-safe
+#      tanh(z) + 0.1z in registers over native fp32/bf16/fp16 strided inputs.
+# ===========================================================================
+GDELTA_V3_CHUNK = 32
+
+if triton is not None:
+
+    @triton.jit
+    def _gdelta_v3_fwd_kernel(
+        K_ptr, V_ptr, A_ptr, BT_ptr, R_ptr, Sck_ptr,
+        T, H, nck,
+        P: tl.constexpr, P_PAD: tl.constexpr,
+        PREC: tl.constexpr, CHUNK: tl.constexpr = 32,
+    ):
+        pid = tl.program_id(0)
+        b = pid // H
+        h = pid % H
+
+        offs_c = tl.arange(0, CHUNK)
+        offs_p = tl.arange(0, P_PAD)
+        mask_p = offs_p < P
+        strict_low = (offs_c[:, None] > offs_c[None, :]).to(tl.float32)
+        causal_low = (offs_c[:, None] >= offs_c[None, :])
+        causal_f = causal_low.to(tl.float32)
+
+        S0 = tl.zeros([P_PAD, P_PAD], dtype=tl.float32)
+
+        for ck in range(nck):
+            base_ck = ((b * nck + ck) * H + h) * (P * P)
+            tl.store(
+                Sck_ptr + base_ck + offs_p[:, None] * P + offs_p[None, :],
+                S0,
+                mask=mask_p[:, None] & mask_p[None, :],
+            )
+            t0 = ck * CHUNK
+            ts = t0 + offs_c
+            val_c = ts < T
+            ts_safe = tl.minimum(ts, T - 1)
+            prev_ts = ts - 1
+            val_prev = val_c & (prev_ts >= 0)
+            prev_safe = tl.maximum(prev_ts, 0)
+
+            bth_q = (b * T + ts_safe) * H + h
+            bth_p = (b * T + prev_safe) * H + h
+            mask_cp = val_c[:, None] & mask_p[None, :]
+            mask_pp = val_prev[:, None] & mask_p[None, :]
+
+            Q_c = tl.load(K_ptr + bth_q[:, None] * P + offs_p[None, :], mask=mask_cp, other=0.0).to(tl.float32)
+            V_c = tl.load(V_ptr + bth_q[:, None] * P + offs_p[None, :], mask=mask_cp, other=0.0).to(tl.float32)
+            P_c = tl.load(K_ptr + bth_p[:, None] * P + offs_p[None, :], mask=mask_pp, other=0.0).to(tl.float32)
+            a_c = tl.load(A_ptr + bth_q, mask=val_c, other=1.0).to(tl.float32)
+            b_c = tl.load(BT_ptr + bth_q, mask=val_c, other=0.0).to(tl.float32)
+
+            iz_f = tl.where(a_c <= 1e-30, 1.0, 0.0)
+            la = tl.where(a_c <= 1e-30, 0.0, tl.log(tl.maximum(a_c, 1e-30)))
+            zc = tl.cumsum(iz_f, axis=0)
+            gc = tl.cumsum(la, axis=0)
+            gamma = tl.where(zc < 0.5, tl.exp(tl.maximum(gc, -100.0)), 0.0)
+            zdiff = tl.abs(zc[:, None] - zc[None, :]) < 0.5
+            Gamma = tl.where(causal_low & zdiff, tl.exp(tl.maximum(gc[:, None] - gc[None, :], -100.0)), 0.0)
+
+            PPt = tl.dot(P_c, tl.trans(P_c), input_precision=PREC)
+            A_mat = (b_c[:, None] * Gamma * strict_low) * PPt
+            T_inv = (offs_c[:, None] == offs_c[None, :]).to(tl.float32)
+            for stage in tl.static_range(5):
+                m = 1 << stage
+                off_mask = ((offs_c[:, None] // (2 * m)) == (offs_c[None, :] // (2 * m))) & ((offs_c[:, None] // m) > (offs_c[None, :] // m))
+                A_s = tl.where(off_mask, A_mat, 0.0)
+                T_inv = T_inv - tl.dot(tl.dot(T_inv, A_s, input_precision=PREC), T_inv, input_precision=PREC)
+
+            W = tl.dot(T_inv, (b_c * gamma)[:, None] * P_c, input_precision=PREC)
+            Y = tl.dot(T_inv, b_c[:, None] * V_c, input_precision=PREC)
+            U = Y - tl.dot(W, tl.trans(S0), input_precision=PREC)
+            QPt = tl.dot(Q_c, tl.trans(P_c), input_precision=PREC)
+            M_causal = (Gamma * causal_f) * QPt
+            R_c = gamma[:, None] * tl.dot(Q_c, tl.trans(S0), input_precision=PREC) + tl.dot(M_causal, U, input_precision=PREC)
+            tl.store(R_ptr + bth_q[:, None] * P + offs_p[None, :], R_c, mask=mask_cp)
+
+            gamma_last = tl.sum(tl.where(offs_c == CHUNK - 1, gamma, 0.0), axis=0)
+            Gamma_last = tl.sum(tl.where(offs_c[:, None] == CHUNK - 1, Gamma, 0.0), axis=0)
+            S0 = gamma_last * S0 + tl.dot(tl.trans(U), Gamma_last[:, None] * P_c, input_precision=PREC)
+
+    @triton.jit
+    def _gdelta_v3_bwd_kernel(
+        K_ptr, V_ptr, A_ptr, BT_ptr, Sck_ptr, G_ptr,
+        DK_ptr, DV_ptr, DA_ptr, DBT_ptr,
+        T, H, nck,
+        P: tl.constexpr, P_PAD: tl.constexpr,
+        PREC: tl.constexpr, CHUNK: tl.constexpr = 32,
+    ):
+        pid = tl.program_id(0)
+        b = pid // H
+        h = pid % H
+
+        offs_c = tl.arange(0, CHUNK)
+        offs_p = tl.arange(0, P_PAD)
+        mask_p = offs_p < P
+        strict_low_b = (offs_c[:, None] > offs_c[None, :])
+        strict_low = strict_low_b.to(tl.float32)
+        causal_low = (offs_c[:, None] >= offs_c[None, :])
+        causal_f = causal_low.to(tl.float32)
+        S_up = (offs_c[:, None] + 1 == offs_c[None, :]).to(tl.float32)
+
+        dS_next = tl.zeros([P_PAD, P_PAD], dtype=tl.float32)
+        dp_boundary = tl.zeros([P_PAD], dtype=tl.float32)
+
+        for ck_rev in range(nck):
+            ck = nck - 1 - ck_rev
+            t0 = ck * CHUNK
+            clen = tl.minimum(CHUNK, T - t0)
+            ts = t0 + offs_c
+            val_c = ts < T
+            ts_safe = tl.minimum(ts, T - 1)
+            prev_ts = ts - 1
+            val_prev = val_c & (prev_ts >= 0)
+            prev_safe = tl.maximum(prev_ts, 0)
+
+            base_ck = ((b * nck + ck) * H + h) * (P * P)
+            S0 = tl.load(
+                Sck_ptr + base_ck + offs_p[:, None] * P + offs_p[None, :],
+                mask=mask_p[:, None] & mask_p[None, :],
+                other=0.0,
+            ).to(tl.float32)
+
+            bth_q = (b * T + ts_safe) * H + h
+            bth_p = (b * T + prev_safe) * H + h
+            mask_cp = val_c[:, None] & mask_p[None, :]
+            mask_pp = val_prev[:, None] & mask_p[None, :]
+
+            Q_c = tl.load(K_ptr + bth_q[:, None] * P + offs_p[None, :], mask=mask_cp, other=0.0).to(tl.float32)
+            V_c = tl.load(V_ptr + bth_q[:, None] * P + offs_p[None, :], mask=mask_cp, other=0.0).to(tl.float32)
+            dR_c = tl.load(G_ptr + bth_q[:, None] * P + offs_p[None, :], mask=mask_cp, other=0.0).to(tl.float32)
+            P_c = tl.load(K_ptr + bth_p[:, None] * P + offs_p[None, :], mask=mask_pp, other=0.0).to(tl.float32)
+            a_c = tl.load(A_ptr + bth_q, mask=val_c, other=1.0).to(tl.float32)
+            b_c = tl.load(BT_ptr + bth_q, mask=val_c, other=0.0).to(tl.float32)
+
+            iz_f = tl.where(a_c <= 1e-30, 1.0, 0.0)
+            la = tl.where(a_c <= 1e-30, 0.0, tl.log(tl.maximum(a_c, 1e-30)))
+            zc = tl.cumsum(iz_f, axis=0)
+            gc = tl.cumsum(la, axis=0)
+            zp = zc - iz_f
+            gp = gc - la
+
+            gamma = tl.where(zc < 0.5, tl.exp(tl.maximum(gc, -100.0)), 0.0)
+            gamma_prev = tl.where(zp < 0.5, tl.exp(tl.maximum(gp, -100.0)), 0.0)
+            Gamma = tl.where(causal_low & (tl.abs(zc[:, None] - zc[None, :]) < 0.5),
+                             tl.exp(tl.maximum(gc[:, None] - gc[None, :], -100.0)), 0.0)
+            Gamma_prev = tl.where(strict_low_b & (tl.abs(zp[:, None] - zc[None, :]) < 0.5),
+                                  tl.exp(tl.maximum(gp[:, None] - gc[None, :], -100.0)), 0.0)
+
+            PPt = tl.dot(P_c, tl.trans(P_c), input_precision=PREC)
+            QPt = tl.dot(Q_c, tl.trans(P_c), input_precision=PREC)
+            A_mat = (b_c[:, None] * Gamma * strict_low) * PPt
+            T_inv = (offs_c[:, None] == offs_c[None, :]).to(tl.float32)
+            for stage in tl.static_range(5):
+                m = 1 << stage
+                off_mask = ((offs_c[:, None] // (2 * m)) == (offs_c[None, :] // (2 * m))) & ((offs_c[:, None] // m) > (offs_c[None, :] // m))
+                A_s = tl.where(off_mask, A_mat, 0.0)
+                T_inv = T_inv - tl.dot(tl.dot(T_inv, A_s, input_precision=PREC), T_inv, input_precision=PREC)
+
+            W = tl.dot(T_inv, (b_c * gamma)[:, None] * P_c, input_precision=PREC)
+            Y = tl.dot(T_inv, b_c[:, None] * V_c, input_precision=PREC)
+            U = Y - tl.dot(W, tl.trans(S0), input_precision=PREC)
+            M_causal = (Gamma * causal_f) * QPt
+
+            gamma_last = tl.sum(tl.where(offs_c == CHUNK - 1, gamma, 0.0), axis=0)
+            Gamma_last = tl.sum(tl.where(offs_c[:, None] == CHUNK - 1, Gamma, 0.0), axis=0)
+            P_end = Gamma_last[:, None] * P_c
+
+            dU = tl.dot(tl.trans(M_causal), dR_c, input_precision=PREC) + tl.dot(P_end, tl.trans(dS_next), input_precision=PREC)
+            Z = tl.dot(tl.trans(T_inv), dU, input_precision=PREC)
+            dV_c = b_c[:, None] * Z
+            dM = tl.dot(dR_c, tl.trans(U), input_precision=PREC) * causal_f
+            dA = -tl.dot(Z, tl.trans(U), input_precision=PREC) * strict_low
+            B0 = tl.dot(P_c, tl.trans(S0), input_precision=PREC)
+            Q0 = tl.dot(Q_c, tl.trans(S0), input_precision=PREC)
+
+            dbt_c = tl.sum(Z * (V_c - gamma[:, None] * B0), axis=1) + tl.sum(dA * Gamma * PPt, axis=1)
+            dQ_c = tl.dot(gamma[:, None] * dR_c, S0, input_precision=PREC) + tl.dot(dM * Gamma, P_c, input_precision=PREC)
+            UdS = tl.dot(U, dS_next, input_precision=PREC)
+            dA_sym = dA * (b_c[:, None] * Gamma)
+            dP_c = (Gamma_last[:, None] * UdS
+                    - tl.dot((b_c * gamma)[:, None] * Z, S0, input_precision=PREC)
+                    + tl.dot(tl.trans(dM * Gamma), Q_c, input_precision=PREC)
+                    + tl.dot(dA_sym + tl.trans(dA_sym), P_c, input_precision=PREC))
+
+            dk_c = dQ_c + tl.dot(S_up, dP_c, input_precision="ieee") + tl.where(offs_c[:, None] == (clen - 1), dp_boundary[None, :], 0.0)
+            dp_boundary = tl.sum(tl.where(offs_c[:, None] == 0, dP_c, 0.0), axis=0)
+
+            dgamma = tl.sum(dR_c * Q0, axis=1) - b_c * tl.sum(Z * B0, axis=1)
+            dgamma = dgamma + tl.where(offs_c == CHUNK - 1, tl.sum(tl.sum(dS_next * S0, axis=1), axis=0), 0.0)
+            dGamma = (dM * QPt + dA * (b_c[:, None] * PPt)
+                      + tl.where(offs_c[:, None] == CHUNK - 1, tl.sum(UdS * P_c, axis=1)[None, :], 0.0)) * strict_low
+            da_c = gamma_prev * tl.sum(dgamma[:, None] * Gamma, axis=0) + tl.sum(tl.dot(tl.trans(Gamma), dGamma, input_precision=PREC) * Gamma_prev, axis=1)
+
+            tl.store(DV_ptr + bth_q[:, None] * P + offs_p[None, :], dV_c, mask=mask_cp)
+            tl.store(DK_ptr + bth_q[:, None] * P + offs_p[None, :], dk_c, mask=mask_cp)
+            tl.store(DA_ptr + bth_q, da_c, mask=val_c)
+            tl.store(DBT_ptr + bth_q, dbt_c, mask=val_c)
+
+            dS_next = (gamma_last * dS_next
+                       + tl.dot(tl.trans(dR_c), gamma[:, None] * Q_c, input_precision=PREC)
+                       - tl.dot(tl.trans(Z), (b_c * gamma)[:, None] * P_c, input_precision=PREC))
+
+    @triton.jit
+    def _node_norm_act_v3_fwd_kernel(
+        h_l_ptr, h_r_ptr, RL_ptr, RR_ptr, RO_ptr, gl_ptr,
+        nw_ptr, nb_ptr, out_ptr,
+        stride_hl_n, stride_hr_n, stride_out_n,
+        nb, eps,
+        BLOCK_NB: tl.constexpr, NORM_MODE: tl.constexpr, ACT_ON: tl.constexpr,
+    ):
+        n = tl.program_id(0)
+        b = tl.arange(0, BLOCK_NB)
+        mask_b = b < nb
+        in_l = n * stride_hl_n + b * 4
+        in_r = n * stride_hr_n + b * 4
+        out_o = n * stride_out_n + b * 4
+        rb = b * 9
+
+        sl = tl.load(h_l_ptr + in_l + 0, mask=mask_b, other=0.0).to(tl.float32)
+        vlx = tl.load(h_l_ptr + in_l + 1, mask=mask_b, other=0.0).to(tl.float32)
+        vly = tl.load(h_l_ptr + in_l + 2, mask=mask_b, other=0.0).to(tl.float32)
+        vlz = tl.load(h_l_ptr + in_l + 3, mask=mask_b, other=0.0).to(tl.float32)
+        sr = tl.load(h_r_ptr + in_r + 0, mask=mask_b, other=0.0).to(tl.float32)
+        vrx = tl.load(h_r_ptr + in_r + 1, mask=mask_b, other=0.0).to(tl.float32)
+        vry = tl.load(h_r_ptr + in_r + 2, mask=mask_b, other=0.0).to(tl.float32)
+        vrz = tl.load(h_r_ptr + in_r + 3, mask=mask_b, other=0.0).to(tl.float32)
+
+        RL0 = tl.load(RL_ptr + rb + 0, mask=mask_b, other=0.0)
+        RL1 = tl.load(RL_ptr + rb + 1, mask=mask_b, other=0.0)
+        RL2 = tl.load(RL_ptr + rb + 2, mask=mask_b, other=0.0)
+        RL3 = tl.load(RL_ptr + rb + 3, mask=mask_b, other=0.0)
+        RL4 = tl.load(RL_ptr + rb + 4, mask=mask_b, other=0.0)
+        RL5 = tl.load(RL_ptr + rb + 5, mask=mask_b, other=0.0)
+        RL6 = tl.load(RL_ptr + rb + 6, mask=mask_b, other=0.0)
+        RL7 = tl.load(RL_ptr + rb + 7, mask=mask_b, other=0.0)
+        RL8 = tl.load(RL_ptr + rb + 8, mask=mask_b, other=0.0)
+        RR0 = tl.load(RR_ptr + rb + 0, mask=mask_b, other=0.0)
+        RR1 = tl.load(RR_ptr + rb + 1, mask=mask_b, other=0.0)
+        RR2 = tl.load(RR_ptr + rb + 2, mask=mask_b, other=0.0)
+        RR3 = tl.load(RR_ptr + rb + 3, mask=mask_b, other=0.0)
+        RR4 = tl.load(RR_ptr + rb + 4, mask=mask_b, other=0.0)
+        RR5 = tl.load(RR_ptr + rb + 5, mask=mask_b, other=0.0)
+        RR6 = tl.load(RR_ptr + rb + 6, mask=mask_b, other=0.0)
+        RR7 = tl.load(RR_ptr + rb + 7, mask=mask_b, other=0.0)
+        RR8 = tl.load(RR_ptr + rb + 8, mask=mask_b, other=0.0)
+        RO0 = tl.load(RO_ptr + rb + 0, mask=mask_b, other=0.0)
+        RO1 = tl.load(RO_ptr + rb + 1, mask=mask_b, other=0.0)
+        RO2 = tl.load(RO_ptr + rb + 2, mask=mask_b, other=0.0)
+        RO3 = tl.load(RO_ptr + rb + 3, mask=mask_b, other=0.0)
+        RO4 = tl.load(RO_ptr + rb + 4, mask=mask_b, other=0.0)
+        RO5 = tl.load(RO_ptr + rb + 5, mask=mask_b, other=0.0)
+        RO6 = tl.load(RO_ptr + rb + 6, mask=mask_b, other=0.0)
+        RO7 = tl.load(RO_ptr + rb + 7, mask=mask_b, other=0.0)
+        RO8 = tl.load(RO_ptr + rb + 8, mask=mask_b, other=0.0)
+
+        gl0 = tl.load(gl_ptr + (n * 2 + 0) * nb + b, mask=mask_b, other=0.0).to(tl.float32)
+        gl1 = tl.load(gl_ptr + (n * 2 + 1) * nb + b, mask=mask_b, other=0.0).to(tl.float32)
+        g0 = tl.sigmoid(gl0)
+        g1 = tl.sigmoid(gl1)
+
+        v0x = RL0 * vlx + RL1 * vly + RL2 * vlz
+        v0y = RL3 * vlx + RL4 * vly + RL5 * vlz
+        v0z = RL6 * vlx + RL7 * vly + RL8 * vlz
+        v1x = RR0 * vrx + RR1 * vry + RR2 * vrz
+        v1y = RR3 * vrx + RR4 * vry + RR5 * vrz
+        v1z = RR6 * vrx + RR7 * vry + RR8 * vrz
+
+        fs = tl.where(mask_b, g0 * sl + g1 * sr, 0.0)
+        fvx = g0 * v0x + g1 * v1x
+        fvy = g0 * v0y + g1 * v1y
+        fvz = g0 * v0z + g1 * v1z
+
+        o0 = fs
+        o1 = tl.where(mask_b, RO0 * fvx + RO1 * fvy + RO2 * fvz, 0.0)
+        o2 = tl.where(mask_b, RO3 * fvx + RO4 * fvy + RO5 * fvz, 0.0)
+        o3 = tl.where(mask_b, RO6 * fvx + RO7 * fvy + RO8 * fvz, 0.0)
+
+        if NORM_MODE == 0:
+            invD = 1.0 / (4.0 * nb)
+            mu = tl.sum(o0 + o1 + o2 + o3, axis=0) * invD
+            c0 = tl.where(mask_b, o0 - mu, 0.0)
+            c1 = tl.where(mask_b, o1 - mu, 0.0)
+            c2 = tl.where(mask_b, o2 - mu, 0.0)
+            c3 = tl.where(mask_b, o3 - mu, 0.0)
+            var = tl.sum(c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3, axis=0) * invD
+            inv_std = tl.rsqrt(var + eps)
+            xh0, xh1, xh2, xh3 = c0 * inv_std, c1 * inv_std, c2 * inv_std, c3 * inv_std
+            w0 = tl.load(nw_ptr + b * 4 + 0, mask=mask_b, other=1.0).to(tl.float32)
+            w1 = tl.load(nw_ptr + b * 4 + 1, mask=mask_b, other=1.0).to(tl.float32)
+            w2 = tl.load(nw_ptr + b * 4 + 2, mask=mask_b, other=1.0).to(tl.float32)
+            w3 = tl.load(nw_ptr + b * 4 + 3, mask=mask_b, other=1.0).to(tl.float32)
+            b0 = tl.load(nb_ptr + b * 4 + 0, mask=mask_b, other=0.0).to(tl.float32)
+            b1 = tl.load(nb_ptr + b * 4 + 1, mask=mask_b, other=0.0).to(tl.float32)
+            b2 = tl.load(nb_ptr + b * 4 + 2, mask=mask_b, other=0.0).to(tl.float32)
+            b3 = tl.load(nb_ptr + b * 4 + 3, mask=mask_b, other=0.0).to(tl.float32)
+            z0 = xh0 * w0 + b0
+            z1 = xh1 * w1 + b1
+            z2 = xh2 * w2 + b2
+            z3 = xh3 * w3 + b3
+        elif NORM_MODE == 1:
+            invD = 1.0 / (4.0 * nb)
+            ms = tl.sum(o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3, axis=0) * invD
+            inv_std = tl.rsqrt(ms + eps)
+            bg = tl.load(nw_ptr + b, mask=mask_b, other=1.0).to(tl.float32)
+            z0 = o0 * inv_std * bg
+            z1 = o1 * inv_std * bg
+            z2 = o2 * inv_std * bg
+            z3 = o3 * inv_std * bg
+        else:
+            ms = 0.25 * (o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3)
+            inv_std = tl.rsqrt(ms + eps)
+            bg = tl.load(nw_ptr + b, mask=mask_b, other=1.0).to(tl.float32)
+            z0 = o0 * inv_std * bg
+            z1 = o1 * inv_std * bg
+            z2 = o2 * inv_std * bg
+            z3 = o3 * inv_std * bg
+
+        if ACT_ON == 1:
+            e0 = tl.exp(-2.0 * tl.abs(z0))
+            e1 = tl.exp(-2.0 * tl.abs(z1))
+            e2 = tl.exp(-2.0 * tl.abs(z2))
+            e3 = tl.exp(-2.0 * tl.abs(z3))
+            z0 = tl.where(z0 >= 0, (1.0 - e0) / (1.0 + e0), (e0 - 1.0) / (1.0 + e0)) + 0.1 * z0
+            z1 = tl.where(z1 >= 0, (1.0 - e1) / (1.0 + e1), (e1 - 1.0) / (1.0 + e1)) + 0.1 * z1
+            z2 = tl.where(z2 >= 0, (1.0 - e2) / (1.0 + e2), (e2 - 1.0) / (1.0 + e2)) + 0.1 * z2
+            z3 = tl.where(z3 >= 0, (1.0 - e3) / (1.0 + e3), (e3 - 1.0) / (1.0 + e3)) + 0.1 * z3
+
+        tl.store(out_ptr + out_o + 0, z0, mask=mask_b)
+        tl.store(out_ptr + out_o + 1, z1, mask=mask_b)
+        tl.store(out_ptr + out_o + 2, z2, mask=mask_b)
+        tl.store(out_ptr + out_o + 3, z3, mask=mask_b)
+
+    @triton.jit
+    def _node_norm_act_v3_bwd_kernel(
+        h_l_ptr, h_r_ptr, RL_ptr, RR_ptr, RO_ptr, gl_ptr,
+        nw_ptr, nb_ptr, gy_ptr,
+        dh_l_ptr, dh_r_ptr, dgl_ptr, dov_ptr, dv0_ptr, dv1_ptr, fv_ptr,
+        dz_ptr, xhat_ptr,
+        stride_hl_n, stride_hr_n, stride_gy_n, stride_dhl_n, stride_dhr_n,
+        nb, eps,
+        BLOCK_NB: tl.constexpr, NORM_MODE: tl.constexpr, ACT_ON: tl.constexpr,
+    ):
+        n = tl.program_id(0)
+        b = tl.arange(0, BLOCK_NB)
+        mask_b = b < nb
+        in_l = n * stride_hl_n + b * 4
+        in_r = n * stride_hr_n + b * 4
+        out_l = n * stride_dhl_n + b * 4
+        out_r = n * stride_dhr_n + b * 4
+        gy_o = n * stride_gy_n + b * 4
+        c4 = (n * nb + b) * 4
+        off3 = (n * nb + b) * 3
+        rb = b * 9
+
+        sl = tl.load(h_l_ptr + in_l + 0, mask=mask_b, other=0.0).to(tl.float32)
+        vlx = tl.load(h_l_ptr + in_l + 1, mask=mask_b, other=0.0).to(tl.float32)
+        vly = tl.load(h_l_ptr + in_l + 2, mask=mask_b, other=0.0).to(tl.float32)
+        vlz = tl.load(h_l_ptr + in_l + 3, mask=mask_b, other=0.0).to(tl.float32)
+        sr = tl.load(h_r_ptr + in_r + 0, mask=mask_b, other=0.0).to(tl.float32)
+        vrx = tl.load(h_r_ptr + in_r + 1, mask=mask_b, other=0.0).to(tl.float32)
+        vry = tl.load(h_r_ptr + in_r + 2, mask=mask_b, other=0.0).to(tl.float32)
+        vrz = tl.load(h_r_ptr + in_r + 3, mask=mask_b, other=0.0).to(tl.float32)
+
+        RL0 = tl.load(RL_ptr + rb + 0, mask=mask_b, other=0.0)
+        RL1 = tl.load(RL_ptr + rb + 1, mask=mask_b, other=0.0)
+        RL2 = tl.load(RL_ptr + rb + 2, mask=mask_b, other=0.0)
+        RL3 = tl.load(RL_ptr + rb + 3, mask=mask_b, other=0.0)
+        RL4 = tl.load(RL_ptr + rb + 4, mask=mask_b, other=0.0)
+        RL5 = tl.load(RL_ptr + rb + 5, mask=mask_b, other=0.0)
+        RL6 = tl.load(RL_ptr + rb + 6, mask=mask_b, other=0.0)
+        RL7 = tl.load(RL_ptr + rb + 7, mask=mask_b, other=0.0)
+        RL8 = tl.load(RL_ptr + rb + 8, mask=mask_b, other=0.0)
+        RR0 = tl.load(RR_ptr + rb + 0, mask=mask_b, other=0.0)
+        RR1 = tl.load(RR_ptr + rb + 1, mask=mask_b, other=0.0)
+        RR2 = tl.load(RR_ptr + rb + 2, mask=mask_b, other=0.0)
+        RR3 = tl.load(RR_ptr + rb + 3, mask=mask_b, other=0.0)
+        RR4 = tl.load(RR_ptr + rb + 4, mask=mask_b, other=0.0)
+        RR5 = tl.load(RR_ptr + rb + 5, mask=mask_b, other=0.0)
+        RR6 = tl.load(RR_ptr + rb + 6, mask=mask_b, other=0.0)
+        RR7 = tl.load(RR_ptr + rb + 7, mask=mask_b, other=0.0)
+        RR8 = tl.load(RR_ptr + rb + 8, mask=mask_b, other=0.0)
+        RO0 = tl.load(RO_ptr + rb + 0, mask=mask_b, other=0.0)
+        RO1 = tl.load(RO_ptr + rb + 1, mask=mask_b, other=0.0)
+        RO2 = tl.load(RO_ptr + rb + 2, mask=mask_b, other=0.0)
+        RO3 = tl.load(RO_ptr + rb + 3, mask=mask_b, other=0.0)
+        RO4 = tl.load(RO_ptr + rb + 4, mask=mask_b, other=0.0)
+        RO5 = tl.load(RO_ptr + rb + 5, mask=mask_b, other=0.0)
+        RO6 = tl.load(RO_ptr + rb + 6, mask=mask_b, other=0.0)
+        RO7 = tl.load(RO_ptr + rb + 7, mask=mask_b, other=0.0)
+        RO8 = tl.load(RO_ptr + rb + 8, mask=mask_b, other=0.0)
+
+        gl0 = tl.load(gl_ptr + (n * 2 + 0) * nb + b, mask=mask_b, other=0.0).to(tl.float32)
+        gl1 = tl.load(gl_ptr + (n * 2 + 1) * nb + b, mask=mask_b, other=0.0).to(tl.float32)
+        g0 = tl.sigmoid(gl0)
+        g1 = tl.sigmoid(gl1)
+
+        v0x = RL0 * vlx + RL1 * vly + RL2 * vlz
+        v0y = RL3 * vlx + RL4 * vly + RL5 * vlz
+        v0z = RL6 * vlx + RL7 * vly + RL8 * vlz
+        v1x = RR0 * vrx + RR1 * vry + RR2 * vrz
+        v1y = RR3 * vrx + RR4 * vry + RR5 * vrz
+        v1z = RR6 * vrx + RR7 * vry + RR8 * vrz
+
+        fs = tl.where(mask_b, g0 * sl + g1 * sr, 0.0)
+        fvx = g0 * v0x + g1 * v1x
+        fvy = g0 * v0y + g1 * v1y
+        fvz = g0 * v0z + g1 * v1z
+
+        o0 = fs
+        o1 = tl.where(mask_b, RO0 * fvx + RO1 * fvy + RO2 * fvz, 0.0)
+        o2 = tl.where(mask_b, RO3 * fvx + RO4 * fvy + RO5 * fvz, 0.0)
+        o3 = tl.where(mask_b, RO6 * fvx + RO7 * fvy + RO8 * fvz, 0.0)
+
+        gy0 = tl.load(gy_ptr + gy_o + 0, mask=mask_b, other=0.0).to(tl.float32)
+        gy1 = tl.load(gy_ptr + gy_o + 1, mask=mask_b, other=0.0).to(tl.float32)
+        gy2 = tl.load(gy_ptr + gy_o + 2, mask=mask_b, other=0.0).to(tl.float32)
+        gy3 = tl.load(gy_ptr + gy_o + 3, mask=mask_b, other=0.0).to(tl.float32)
+
+        if NORM_MODE == 0:
+            invD = 1.0 / (4.0 * nb)
+            mu = tl.sum(o0 + o1 + o2 + o3, axis=0) * invD
+            c0 = tl.where(mask_b, o0 - mu, 0.0)
+            c1 = tl.where(mask_b, o1 - mu, 0.0)
+            c2 = tl.where(mask_b, o2 - mu, 0.0)
+            c3 = tl.where(mask_b, o3 - mu, 0.0)
+            var = tl.sum(c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3, axis=0) * invD
+            inv_std = tl.rsqrt(var + eps)
+            xh0, xh1, xh2, xh3 = c0 * inv_std, c1 * inv_std, c2 * inv_std, c3 * inv_std
+            w0 = tl.load(nw_ptr + b * 4 + 0, mask=mask_b, other=1.0).to(tl.float32)
+            w1 = tl.load(nw_ptr + b * 4 + 1, mask=mask_b, other=1.0).to(tl.float32)
+            w2 = tl.load(nw_ptr + b * 4 + 2, mask=mask_b, other=1.0).to(tl.float32)
+            w3 = tl.load(nw_ptr + b * 4 + 3, mask=mask_b, other=1.0).to(tl.float32)
+            b0 = tl.load(nb_ptr + b * 4 + 0, mask=mask_b, other=0.0).to(tl.float32)
+            b1 = tl.load(nb_ptr + b * 4 + 1, mask=mask_b, other=0.0).to(tl.float32)
+            b2 = tl.load(nb_ptr + b * 4 + 2, mask=mask_b, other=0.0).to(tl.float32)
+            b3 = tl.load(nb_ptr + b * 4 + 3, mask=mask_b, other=0.0).to(tl.float32)
+            z0 = xh0 * w0 + b0
+            z1 = xh1 * w1 + b1
+            z2 = xh2 * w2 + b2
+            z3 = xh3 * w3 + b3
+            if ACT_ON == 1:
+                e0 = tl.exp(-2.0 * tl.abs(z0))
+                e1 = tl.exp(-2.0 * tl.abs(z1))
+                e2 = tl.exp(-2.0 * tl.abs(z2))
+                e3 = tl.exp(-2.0 * tl.abs(z3))
+                dz0 = gy0 * (4.0 * e0 / ((1.0 + e0) * (1.0 + e0)) + 0.1)
+                dz1 = gy1 * (4.0 * e1 / ((1.0 + e1) * (1.0 + e1)) + 0.1)
+                dz2 = gy2 * (4.0 * e2 / ((1.0 + e2) * (1.0 + e2)) + 0.1)
+                dz3 = gy3 * (4.0 * e3 / ((1.0 + e3) * (1.0 + e3)) + 0.1)
+            else:
+                dz0, dz1, dz2, dz3 = gy0, gy1, gy2, gy3
+            dxh0 = tl.where(mask_b, dz0 * w0, 0.0)
+            dxh1 = tl.where(mask_b, dz1 * w1, 0.0)
+            dxh2 = tl.where(mask_b, dz2 * w2, 0.0)
+            dxh3 = tl.where(mask_b, dz3 * w3, 0.0)
+            s_dxh = tl.sum(dxh0 + dxh1 + dxh2 + dxh3, axis=0)
+            s_dxh_xh = tl.sum(dxh0 * xh0 + dxh1 * xh1 + dxh2 * xh2 + dxh3 * xh3, axis=0)
+            ds_out = (dxh0 - (s_dxh + xh0 * s_dxh_xh) * invD) * inv_std
+            dovx = (dxh1 - (s_dxh + xh1 * s_dxh_xh) * invD) * inv_std
+            dovy = (dxh2 - (s_dxh + xh2 * s_dxh_xh) * invD) * inv_std
+            dovz = (dxh3 - (s_dxh + xh3 * s_dxh_xh) * invD) * inv_std
+        elif NORM_MODE == 1:
+            invD = 1.0 / (4.0 * nb)
+            ms = tl.sum(o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3, axis=0) * invD
+            inv_std = tl.rsqrt(ms + eps)
+            xh0, xh1, xh2, xh3 = o0 * inv_std, o1 * inv_std, o2 * inv_std, o3 * inv_std
+            bg = tl.load(nw_ptr + b, mask=mask_b, other=1.0).to(tl.float32)
+            z0, z1, z2, z3 = xh0 * bg, xh1 * bg, xh2 * bg, xh3 * bg
+            if ACT_ON == 1:
+                e0 = tl.exp(-2.0 * tl.abs(z0))
+                e1 = tl.exp(-2.0 * tl.abs(z1))
+                e2 = tl.exp(-2.0 * tl.abs(z2))
+                e3 = tl.exp(-2.0 * tl.abs(z3))
+                dz0 = gy0 * (4.0 * e0 / ((1.0 + e0) * (1.0 + e0)) + 0.1)
+                dz1 = gy1 * (4.0 * e1 / ((1.0 + e1) * (1.0 + e1)) + 0.1)
+                dz2 = gy2 * (4.0 * e2 / ((1.0 + e2) * (1.0 + e2)) + 0.1)
+                dz3 = gy3 * (4.0 * e3 / ((1.0 + e3) * (1.0 + e3)) + 0.1)
+            else:
+                dz0, dz1, dz2, dz3 = gy0, gy1, gy2, gy3
+            dxh0 = tl.where(mask_b, dz0 * bg, 0.0)
+            dxh1 = tl.where(mask_b, dz1 * bg, 0.0)
+            dxh2 = tl.where(mask_b, dz2 * bg, 0.0)
+            dxh3 = tl.where(mask_b, dz3 * bg, 0.0)
+            s_dxh_xh = tl.sum(dxh0 * xh0 + dxh1 * xh1 + dxh2 * xh2 + dxh3 * xh3, axis=0)
+            ds_out = (dxh0 - xh0 * (s_dxh_xh * invD)) * inv_std
+            dovx = (dxh1 - xh1 * (s_dxh_xh * invD)) * inv_std
+            dovy = (dxh2 - xh2 * (s_dxh_xh * invD)) * inv_std
+            dovz = (dxh3 - xh3 * (s_dxh_xh * invD)) * inv_std
+        else:
+            ms = 0.25 * (o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3)
+            inv_std = tl.rsqrt(ms + eps)
+            xh0, xh1, xh2, xh3 = o0 * inv_std, o1 * inv_std, o2 * inv_std, o3 * inv_std
+            bg = tl.load(nw_ptr + b, mask=mask_b, other=1.0).to(tl.float32)
+            z0, z1, z2, z3 = xh0 * bg, xh1 * bg, xh2 * bg, xh3 * bg
+            if ACT_ON == 1:
+                e0 = tl.exp(-2.0 * tl.abs(z0))
+                e1 = tl.exp(-2.0 * tl.abs(z1))
+                e2 = tl.exp(-2.0 * tl.abs(z2))
+                e3 = tl.exp(-2.0 * tl.abs(z3))
+                dz0 = gy0 * (4.0 * e0 / ((1.0 + e0) * (1.0 + e0)) + 0.1)
+                dz1 = gy1 * (4.0 * e1 / ((1.0 + e1) * (1.0 + e1)) + 0.1)
+                dz2 = gy2 * (4.0 * e2 / ((1.0 + e2) * (1.0 + e2)) + 0.1)
+                dz3 = gy3 * (4.0 * e3 / ((1.0 + e3) * (1.0 + e3)) + 0.1)
+            else:
+                dz0, dz1, dz2, dz3 = gy0, gy1, gy2, gy3
+            dxh0, dxh1, dxh2, dxh3 = dz0 * bg, dz1 * bg, dz2 * bg, dz3 * bg
+            s_dxh_xh = 0.25 * (dxh0 * xh0 + dxh1 * xh1 + dxh2 * xh2 + dxh3 * xh3)
+            ds_out = (dxh0 - xh0 * s_dxh_xh) * inv_std
+            dovx = (dxh1 - xh1 * s_dxh_xh) * inv_std
+            dovy = (dxh2 - xh2 * s_dxh_xh) * inv_std
+            dovz = (dxh3 - xh3 * s_dxh_xh) * inv_std
+
+        tl.store(dz_ptr + c4 + 0, dz0, mask=mask_b)
+        tl.store(dz_ptr + c4 + 1, dz1, mask=mask_b)
+        tl.store(dz_ptr + c4 + 2, dz2, mask=mask_b)
+        tl.store(dz_ptr + c4 + 3, dz3, mask=mask_b)
+        tl.store(xhat_ptr + c4 + 0, xh0, mask=mask_b)
+        tl.store(xhat_ptr + c4 + 1, xh1, mask=mask_b)
+        tl.store(xhat_ptr + c4 + 2, xh2, mask=mask_b)
+        tl.store(xhat_ptr + c4 + 3, xh3, mask=mask_b)
+
+        dfvx = RO0 * dovx + RO3 * dovy + RO6 * dovz
+        dfvy = RO1 * dovx + RO4 * dovy + RO7 * dovz
+        dfvz = RO2 * dovx + RO5 * dovy + RO8 * dovz
+
+        dg0 = ds_out * sl + (dfvx * v0x + dfvy * v0y + dfvz * v0z)
+        dg1 = ds_out * sr + (dfvx * v1x + dfvy * v1y + dfvz * v1z)
+        dgl0 = dg0 * g0 * (1.0 - g0)
+        dgl1 = dg1 * g1 * (1.0 - g1)
+
+        dsl = g0 * ds_out
+        dsr = g1 * ds_out
+        dv0x, dv0y, dv0z = g0 * dfvx, g0 * dfvy, g0 * dfvz
+        dv1x, dv1y, dv1z = g1 * dfvx, g1 * dfvy, g1 * dfvz
+
+        dvlx = RL0 * dv0x + RL3 * dv0y + RL6 * dv0z
+        dvly = RL1 * dv0x + RL4 * dv0y + RL7 * dv0z
+        dvlz = RL2 * dv0x + RL5 * dv0y + RL8 * dv0z
+        dvrx = RR0 * dv1x + RR3 * dv1y + RR6 * dv1z
+        dvry = RR1 * dv1x + RR4 * dv1y + RR7 * dv1z
+        dvrz = RR2 * dv1x + RR5 * dv1y + RR8 * dv1z
+
+        tl.store(dh_l_ptr + out_l + 0, dsl, mask=mask_b)
+        tl.store(dh_l_ptr + out_l + 1, dvlx, mask=mask_b)
+        tl.store(dh_l_ptr + out_l + 2, dvly, mask=mask_b)
+        tl.store(dh_l_ptr + out_l + 3, dvlz, mask=mask_b)
+        tl.store(dh_r_ptr + out_r + 0, dsr, mask=mask_b)
+        tl.store(dh_r_ptr + out_r + 1, dvrx, mask=mask_b)
+        tl.store(dh_r_ptr + out_r + 2, dvry, mask=mask_b)
+        tl.store(dh_r_ptr + out_r + 3, dvrz, mask=mask_b)
+        tl.store(dgl_ptr + (n * 2 + 0) * nb + b, dgl0, mask=mask_b)
+        tl.store(dgl_ptr + (n * 2 + 1) * nb + b, dgl1, mask=mask_b)
+        tl.store(dov_ptr + off3 + 0, dovx, mask=mask_b)
+        tl.store(dov_ptr + off3 + 1, dovy, mask=mask_b)
+        tl.store(dov_ptr + off3 + 2, dovz, mask=mask_b)
+        tl.store(dv0_ptr + off3 + 0, dv0x, mask=mask_b)
+        tl.store(dv0_ptr + off3 + 1, dv0y, mask=mask_b)
+        tl.store(dv0_ptr + off3 + 2, dv0z, mask=mask_b)
+        tl.store(dv1_ptr + off3 + 0, dv1x, mask=mask_b)
+        tl.store(dv1_ptr + off3 + 1, dv1y, mask=mask_b)
+        tl.store(dv1_ptr + off3 + 2, dv1z, mask=mask_b)
+        tl.store(fv_ptr + off3 + 0, fvx, mask=mask_b)
+        tl.store(fv_ptr + off3 + 1, fvy, mask=mask_b)
+        tl.store(fv_ptr + off3 + 2, fvz, mask=mask_b)
+
+
+def _gdelta_v3_prec():
+    return "tf32" if torch.backends.cuda.matmul.allow_tf32 else "ieee"
+
+
+def _gdelta_v3_fwd_cpu(k, v, a, bt):
+    """Chunk-32 WY forward pass in pure PyTorch (CPU/fallback oracle)."""
+    B, T, H, P = k.shape
+    C = GDELTA_V3_CHUNK
+    nck = max(1, (T + C - 1) // C)
+    k, v, a, bt = k.float(), v.float(), a.float(), bt.float()
+    r = torch.empty_like(k)
+    Sck = torch.empty(B, nck, H, P, P, device=k.device, dtype=torch.float32)
+    S0 = k.new_zeros(B, H, P, P)
+    offs = torch.arange(C, device=k.device)
+    strict_low = (offs[:, None] > offs[None, :]).to(torch.float32)
+    causal_low = (offs[:, None] >= offs[None, :]).to(torch.float32)
+    eye_c = torch.eye(C, device=k.device, dtype=torch.float32)
+
+    for ck in range(nck):
+        Sck[:, ck] = S0
+        t0 = ck * C
+        t1 = min(T, t0 + C)
+        clen = t1 - t0
+        Q_c = k.new_zeros(B, H, C, P)
+        P_c = k.new_zeros(B, H, C, P)
+        V_c = k.new_zeros(B, H, C, P)
+        a_c = k.new_ones(B, H, C)
+        b_c = k.new_zeros(B, H, C)
+
+        Q_c[:, :, :clen] = k[:, t0:t1].permute(0, 2, 1, 3)
+        V_c[:, :, :clen] = v[:, t0:t1].permute(0, 2, 1, 3)
+        a_c[:, :, :clen] = a[:, t0:t1].permute(0, 2, 1)
+        b_c[:, :, :clen] = bt[:, t0:t1].permute(0, 2, 1)
+        if t0 > 0:
+            P_c[:, :, 0] = k[:, t0 - 1]
+        if clen > 1:
+            P_c[:, :, 1:clen] = k[:, t0:t1 - 1].permute(0, 2, 1, 3)
+
+        iz = (a_c <= 1e-30).to(torch.int32)
+        la = torch.where(iz > 0, torch.zeros_like(a_c), torch.log(a_c.clamp_min(1e-30)))
+        zc = iz.cumsum(-1)
+        gc = la.cumsum(-1)
+        gamma = torch.where(zc == 0, torch.exp(gc.clamp_min(-100.0)), torch.zeros_like(a_c))
+        zdiff = (zc[..., :, None] - zc[..., None, :]) == 0
+        Gamma = torch.where((causal_low > 0)[None, None] & zdiff,
+                            torch.exp((gc[..., :, None] - gc[..., None, :]).clamp_min(-100.0)),
+                            torch.zeros_like(causal_low)[None, None])
+
+        PPt = torch.matmul(P_c, P_c.mT)
+        A_mat = (b_c[..., None] * Gamma * strict_low[None, None]) * PPt
+        T_inv = eye_c.view(1, 1, C, C).expand(B, H, C, C).clone()
+        for stage in range(5):
+            m = 1 << stage
+            om = ((offs[:, None] // (2 * m)) == (offs[None, :] // (2 * m))) & ((offs[:, None] // m) > (offs[None, :] // m))
+            A_s = torch.where(om[None, None], A_mat, torch.zeros_like(A_mat))
+            T_inv = T_inv - torch.matmul(torch.matmul(T_inv, A_s), T_inv)
+
+        W = torch.matmul(T_inv, (b_c * gamma)[..., None] * P_c)
+        Y = torch.matmul(T_inv, b_c[..., None] * V_c)
+        U = Y - torch.matmul(W, S0.mT)
+        QPt = torch.matmul(Q_c, P_c.mT)
+        M_causal = (Gamma * causal_low[None, None]) * QPt
+        R_c = gamma[..., None] * torch.matmul(Q_c, S0.mT) + torch.matmul(M_causal, U)
+        r[:, t0:t1] = R_c[:, :, :clen].permute(0, 2, 1, 3)
+
+        S0 = gamma[:, :, -1, None, None] * S0 + torch.matmul(U.mT, Gamma[:, :, -1, :, None] * P_c)
+    return r, Sck
+
+
+def _gdelta_v3_bwd_cpu(k, v, a, bt, Sck, gr):
+    """Chunk-32 WY backward pass in pure PyTorch (CPU/fallback oracle)."""
+    B, T, H, P = k.shape
+    C = GDELTA_V3_CHUNK
+    nck = Sck.shape[1]
+    k, v, a, bt, gr = k.float(), v.float(), a.float(), bt.float(), gr.float()
+    dk = torch.empty_like(k)
+    dv = torch.empty_like(v)
+    da = torch.empty_like(a)
+    dbt = torch.empty_like(bt)
+
+    offs = torch.arange(C, device=k.device)
+    strict_low_b = offs[:, None] > offs[None, :]
+    strict_low = strict_low_b.to(torch.float32)
+    causal_low = (offs[:, None] >= offs[None, :]).to(torch.float32)
+    S_up = (offs[:, None] + 1 == offs[None, :]).to(torch.float32)
+    eye_c = torch.eye(C, device=k.device, dtype=torch.float32)
+
+    dS_next = k.new_zeros(B, H, P, P)
+    dp_boundary = k.new_zeros(B, H, P)
+
+    for ck in range(nck - 1, -1, -1):
+        t0 = ck * C
+        t1 = min(T, t0 + C)
+        clen = t1 - t0
+        S0 = Sck[:, ck].float()
+        Q_c = k.new_zeros(B, H, C, P)
+        P_c = k.new_zeros(B, H, C, P)
+        V_c = k.new_zeros(B, H, C, P)
+        dR_c = k.new_zeros(B, H, C, P)
+        a_c = k.new_ones(B, H, C)
+        b_c = k.new_zeros(B, H, C)
+
+        Q_c[:, :, :clen] = k[:, t0:t1].permute(0, 2, 1, 3)
+        V_c[:, :, :clen] = v[:, t0:t1].permute(0, 2, 1, 3)
+        dR_c[:, :, :clen] = gr[:, t0:t1].permute(0, 2, 1, 3)
+        a_c[:, :, :clen] = a[:, t0:t1].permute(0, 2, 1)
+        b_c[:, :, :clen] = bt[:, t0:t1].permute(0, 2, 1)
+        if t0 > 0:
+            P_c[:, :, 0] = k[:, t0 - 1]
+        if clen > 1:
+            P_c[:, :, 1:clen] = k[:, t0:t1 - 1].permute(0, 2, 1, 3)
+
+        iz = (a_c <= 1e-30).to(torch.int32)
+        la = torch.where(iz > 0, torch.zeros_like(a_c), torch.log(a_c.clamp_min(1e-30)))
+        zc = iz.cumsum(-1)
+        gc = la.cumsum(-1)
+        zp = zc - iz
+        gp = gc - la
+        gamma = torch.where(zc == 0, torch.exp(gc.clamp_min(-100.0)), torch.zeros_like(a_c))
+        gamma_prev = torch.where(zp == 0, torch.exp(gp.clamp_min(-100.0)), torch.zeros_like(a_c))
+        Gamma = torch.where((causal_low > 0)[None, None] & ((zc[..., :, None] - zc[..., None, :]) == 0),
+                            torch.exp((gc[..., :, None] - gc[..., None, :]).clamp_min(-100.0)),
+                            torch.zeros_like(causal_low)[None, None])
+        Gamma_prev = torch.where(strict_low_b[None, None] & ((zp[..., :, None] - zc[..., None, :]) == 0),
+                                 torch.exp((gp[..., :, None] - gc[..., None, :]).clamp_min(-100.0)),
+                                 torch.zeros_like(strict_low)[None, None])
+
+        PPt = torch.matmul(P_c, P_c.mT)
+        QPt = torch.matmul(Q_c, P_c.mT)
+        A_mat = (b_c[..., None] * Gamma * strict_low[None, None]) * PPt
+        T_inv = eye_c.view(1, 1, C, C).expand(B, H, C, C).clone()
+        for stage in range(5):
+            m = 1 << stage
+            om = ((offs[:, None] // (2 * m)) == (offs[None, :] // (2 * m))) & ((offs[:, None] // m) > (offs[None, :] // m))
+            A_s = torch.where(om[None, None], A_mat, torch.zeros_like(A_mat))
+            T_inv = T_inv - torch.matmul(torch.matmul(T_inv, A_s), T_inv)
+
+        W = torch.matmul(T_inv, (b_c * gamma)[..., None] * P_c)
+        Y = torch.matmul(T_inv, b_c[..., None] * V_c)
+        U = Y - torch.matmul(W, S0.mT)
+        M_causal = (Gamma * causal_low[None, None]) * QPt
+
+        P_end = Gamma[:, :, -1, :, None] * P_c
+        dU = torch.matmul(M_causal.mT, dR_c) + torch.matmul(P_end, dS_next.mT)
+        Z = torch.matmul(T_inv.mT, dU)
+        dV_c = b_c[..., None] * Z
+        dM = torch.matmul(dR_c, U.mT) * causal_low[None, None]
+        dA = -torch.matmul(Z, U.mT) * strict_low[None, None]
+        B0 = torch.matmul(P_c, S0.mT)
+        Q0 = torch.matmul(Q_c, S0.mT)
+
+        dbt_c = (Z * (V_c - gamma[..., None] * B0)).sum(-1) + (dA * Gamma * PPt).sum(-1)
+        dQ_c = torch.matmul(gamma[..., None] * dR_c, S0) + torch.matmul(dM * Gamma, P_c)
+        UdS = torch.matmul(U, dS_next)
+        dA_sym = dA * (b_c[..., None] * Gamma)
+        dP_c = (Gamma[:, :, -1, :, None] * UdS
+                - torch.matmul((b_c * gamma)[..., None] * Z, S0)
+                + torch.matmul((dM * Gamma).mT, Q_c)
+                + torch.matmul(dA_sym + dA_sym.mT, P_c))
+
+        dk_c = dQ_c + torch.matmul(S_up[None, None], dP_c)
+        dk_c[:, :, clen - 1] += dp_boundary
+        dp_boundary = dP_c[:, :, 0]
+
+        dgamma = (dR_c * Q0).sum(-1) - b_c * (Z * B0).sum(-1)
+        dgamma[:, :, -1] += (dS_next * S0).sum(dim=(-2, -1))
+        dGamma = dM * QPt + dA * (b_c[..., None] * PPt)
+        dGamma[:, :, -1, :] += (UdS * P_c).sum(-1)
+        dGamma = dGamma * strict_low[None, None]
+        da_c = gamma_prev * (dgamma[..., None] * Gamma).sum(-2) + (torch.matmul(Gamma.mT, dGamma) * Gamma_prev).sum(-1)
+
+        dv[:, t0:t1] = dV_c[:, :, :clen].permute(0, 2, 1, 3)
+        dk[:, t0:t1] = dk_c[:, :, :clen].permute(0, 2, 1, 3)
+        da[:, t0:t1] = da_c[:, :, :clen].permute(0, 2, 1)
+        dbt[:, t0:t1] = dbt_c[:, :, :clen].permute(0, 2, 1)
+
+        dS_next = (gamma[:, :, -1, None, None] * dS_next
+                   + torch.matmul(dR_c.mT, gamma[..., None] * Q_c)
+                   - torch.matmul(Z.mT, (b_c * gamma)[..., None] * P_c))
+    return dk, dv, da, dbt
+
+
+def _gdelta_v3_fwd_impl(k, v, a, bt):
+    B, T, H, P = k.shape
+    C = GDELTA_V3_CHUNK
+    nck = max(1, (T + C - 1) // C)
+    if triton_available() and k.is_cuda:
+        P_PAD = 32 if P >= 32 else 16
+        r = torch.empty_like(k)
+        Sck = torch.empty(B, nck, H, P, P, device=k.device, dtype=torch.float32)
+        if T > 0:
+            _gdelta_v3_fwd_kernel[(B * H,)](
+                k, v, a, bt, r, Sck, T, H, nck,
+                P=P, P_PAD=P_PAD, PREC=_gdelta_v3_prec(), num_warps=4)
+        return r, Sck
+    return _gdelta_v3_fwd_cpu(k, v, a, bt)
+
+
+def _gdelta_v3_bwd_impl(k, v, a, bt, Sck, gr):
+    B, T, H, P = k.shape
+    nck = Sck.shape[1]
+    if triton_available() and k.is_cuda:
+        P_PAD = 32 if P >= 32 else 16
+        dk = torch.empty_like(k)
+        dv = torch.empty_like(v)
+        da = torch.empty_like(a)
+        dbt = torch.empty_like(bt)
+        if T > 0:
+            _gdelta_v3_bwd_kernel[(B * H,)](
+                k, v, a, bt, Sck, gr,
+                dk, dv, da, dbt, T, H, nck,
+                P=P, P_PAD=P_PAD, PREC=_gdelta_v3_prec(), num_warps=4)
+        return dk, dv, da, dbt
+    return _gdelta_v3_bwd_cpu(k, v, a, bt, Sck, gr)
+
+
+class GDeltaTritonV3(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, k, v, a, bt):
+        r, Sck = _gdelta_v3_fwd_impl(k, v, a, bt)
+        ctx.save_for_backward(k, v, a, bt, Sck)
+        return r
+
+    @staticmethod
+    def backward(ctx, gr):
+        k, v, a, bt, Sck = ctx.saved_tensors
+        return _gdelta_v3_bwd_impl(k, v, a, bt, Sck, gr.float().contiguous())
+
+
+def _node_norm_act_reference(h_l, h_r, R_L, R_R, R_O, g_logits, nw, nb_bias, norm_mode_id, act_on, eps):
+    """Exact differentiable PyTorch reference for fused node + norm + act (trim_fusion_gate, g2=0)."""
+    dt = h_l.dtype
+    N, nb, _ = h_l.shape
+    g = torch.sigmoid(g_logits.float())
+    hl, hr = h_l.float(), h_r.float()
+    v0 = torch.einsum('kij,nkj->nki', R_L.float(), hl[..., 1:])
+    v1 = torch.einsum('kij,nkj->nki', R_R.float(), hr[..., 1:])
+    g0 = g[:, 0].unsqueeze(-1)
+    g1 = g[:, 1].unsqueeze(-1)
+    fs = g[:, 0] * hl[..., 0] + g[:, 1] * hr[..., 0]
+    fv = g0 * v0 + g1 * v1
+    ov = torch.einsum('kij,nkj->nki', R_O.float(), fv)
+    parent = torch.cat([fs.unsqueeze(-1), ov], -1).reshape(N, 4 * nb)
+    if norm_mode_id == 0:
+        parent = torch.nn.functional.layer_norm(parent, (4 * nb,), nw.float(), nb_bias.float(), float(eps))
+    elif norm_mode_id == 1:
+        rms = torch.sqrt((parent * parent).mean(-1, keepdim=True) + float(eps))
+        parent = ((parent / rms).reshape(N, nb, 4) * nw.float()[None, :, None]).reshape(N, 4 * nb)
+    else:
+        pb = parent.reshape(N, nb, 4)
+        rms = torch.sqrt((pb * pb).mean(-1, keepdim=True) + float(eps))
+        parent = (pb / rms * nw.float()[None, :, None]).reshape(N, 4 * nb)
+    if act_on:
+        parent = torch.tanh(parent) + 0.1 * parent
+    return parent.to(dt)
+
+
+def _norm_bwd_grad_w(dz_out, xh_out, nw, nbias, norm_mode_id):
+    if norm_mode_id == 0:
+        dnw = (dz_out * xh_out).sum(dim=0).reshape(nw.shape).to(nw.dtype)
+        dnb = dz_out.sum(dim=0).reshape(nbias.shape).to(nbias.dtype)
+    else:
+        dnw = (dz_out * xh_out).sum(dim=(0, 2)).reshape(nw.shape).to(nw.dtype)
+        dnb = torch.zeros_like(nbias)
+    return dnw, dnb
+
+
+def _node_norm_act_v3_fwd_impl(h_l, h_r, R_L, R_R, R_O, g_logits, nw, nb_bias, norm_mode_id, act_on, eps):
+    if triton_available() and h_l.is_cuda:
+        N, nb, _ = h_l.shape
+        h_lc = h_l if (h_l.stride(1) == 4 and h_l.stride(2) == 1) else h_l.contiguous()
+        h_rc = h_r if (h_r.stride(1) == 4 and h_r.stride(2) == 1) else h_r.contiguous()
+        Rl = R_L.reshape(nb, 9).float().contiguous()
+        Rr = R_R.reshape(nb, 9).float().contiguous()
+        Ro = R_O.reshape(nb, 9).float().contiguous()
+        glc = g_logits.contiguous()
+        nwc = nw.float().contiguous()
+        nbc = nb_bias.float().contiguous()
+        out = torch.empty((N, 4 * nb), device=h_l.device, dtype=h_l.dtype)
+        BLOCK_NB = triton.next_power_of_2(nb)
+        _node_norm_act_v3_fwd_kernel[(N,)](
+            h_lc, h_rc, Rl, Rr, Ro, glc, nwc, nbc, out,
+            h_lc.stride(0), h_rc.stride(0), out.stride(0),
+            nb, float(eps),
+            BLOCK_NB=BLOCK_NB, NORM_MODE=int(norm_mode_id), ACT_ON=int(bool(act_on)),
+            num_warps=4,
+        )
+        return out
+    return _node_norm_act_reference(h_l, h_r, R_L, R_R, R_O, g_logits, nw, nb_bias, norm_mode_id, act_on, eps)
+
+
+def _node_norm_act_v3_bwd_impl(h_l, h_r, R_L, R_R, R_O, g_logits, nw, nb_bias, gy, norm_mode_id, act_on, eps):
+    N, nb, _ = h_l.shape
+    if triton_available() and h_l.is_cuda:
+        h_lc = h_l if (h_l.stride(1) == 4 and h_l.stride(2) == 1) else h_l.contiguous()
+        h_rc = h_r if (h_r.stride(1) == 4 and h_r.stride(2) == 1) else h_r.contiguous()
+        gyc = gy.contiguous() if gy.stride(-1) != 1 else gy
+        Rl = R_L.reshape(nb, 9).float().contiguous()
+        Rr = R_R.reshape(nb, 9).float().contiguous()
+        Ro = R_O.reshape(nb, 9).float().contiguous()
+        glc = g_logits.contiguous()
+        nwc = nw.float().contiguous()
+        nbc = nb_bias.float().contiguous()
+        dh_l = torch.empty((N, nb, 4), device=h_l.device, dtype=h_l.dtype)
+        dh_r = torch.empty((N, nb, 4), device=h_r.device, dtype=h_r.dtype)
+        dgl = torch.empty((N, 2, nb), device=h_l.device, dtype=g_logits.dtype)
+        dov = torch.empty((N, nb, 3), device=h_l.device, dtype=torch.float32)
+        dv0 = torch.empty((N, nb, 3), device=h_l.device, dtype=torch.float32)
+        dv1 = torch.empty((N, nb, 3), device=h_l.device, dtype=torch.float32)
+        fv = torch.empty((N, nb, 3), device=h_l.device, dtype=torch.float32)
+        dz_out = torch.empty((N, nb, 4), device=h_l.device, dtype=torch.float32)
+        xh_out = torch.empty((N, nb, 4), device=h_l.device, dtype=torch.float32)
+        BLOCK_NB = triton.next_power_of_2(nb)
+        _node_norm_act_v3_bwd_kernel[(N,)](
+            h_lc, h_rc, Rl, Rr, Ro, glc, nwc, nbc, gyc,
+            dh_l, dh_r, dgl, dov, dv0, dv1, fv,
+            dz_out, xh_out,
+            h_lc.stride(0), h_rc.stride(0), gyc.stride(0), dh_l.stride(0), dh_r.stride(0),
+            nb, float(eps),
+            BLOCK_NB=BLOCK_NB, NORM_MODE=int(norm_mode_id), ACT_ON=int(bool(act_on)),
+            num_warps=4,
+        )
+        dR_L = torch.einsum('nki,nkj->kij', dv0, h_lc[..., 1:].float()).to(R_L.dtype)
+        dR_R = torch.einsum('nki,nkj->kij', dv1, h_rc[..., 1:].float()).to(R_R.dtype)
+        dR_O = torch.einsum('nki,nkj->kij', dov, fv).to(R_O.dtype)
+        dnw, dnb = _norm_bwd_grad_w(dz_out, xh_out, nw, nb_bias, norm_mode_id)
+        return dh_l, dh_r, dR_L, dR_R, dR_O, dgl, dnw, dnb
+    # Analytic reference backward on CPU/MPS (safe inside custom_op where Autograd key is excluded)
+    hl, hr = h_l.float(), h_r.float()
+    Rl, Rr, Ro = R_L.float(), R_R.float(), R_O.float()
+    g = torch.sigmoid(g_logits.float())
+    g0, g1 = g[:, 0], g[:, 1]
+    v0 = torch.einsum('kij,nkj->nki', Rl, hl[..., 1:])
+    v1 = torch.einsum('kij,nkj->nki', Rr, hr[..., 1:])
+    fs = g0 * hl[..., 0] + g1 * hr[..., 0]
+    fv = g0.unsqueeze(-1) * v0 + g1.unsqueeze(-1) * v1
+    ov = torch.einsum('kij,nkj->nki', Ro, fv)
+    o = torch.cat([fs.unsqueeze(-1), ov], -1)
+    gyb = gy.float().reshape(N, nb, 4)
+
+    def _dact(z_t):
+        if not act_on:
+            return gyb
+        ev = torch.exp(-2.0 * z_t.abs())
+        return gyb * (4.0 * ev / ((1.0 + ev) * (1.0 + ev)) + 0.1)
+
+    if norm_mode_id == 0:
+        D = 4.0 * nb
+        mu = o.reshape(N, -1).mean(-1, keepdim=True).unsqueeze(-1)
+        c = o - mu
+        inv_std = torch.rsqrt((c * c).reshape(N, -1).mean(-1, keepdim=True).unsqueeze(-1) + float(eps))
+        xh = c * inv_std
+        w = nw.float().reshape(1, nb, 4)
+        z = xh * w + nb_bias.float().reshape(1, nb, 4)
+        dz = _dact(z)
+        dxh = dz * w
+        s_dxh = dxh.reshape(N, -1).sum(-1).view(N, 1, 1)
+        s_dxh_xh = (dxh * xh).reshape(N, -1).sum(-1).view(N, 1, 1)
+        do = (dxh - (s_dxh + xh * s_dxh_xh) / D) * inv_std
+        dnw = (dz * xh).sum(0).reshape(nw.shape).to(nw.dtype)
+        dnb = dz.sum(0).reshape(nb_bias.shape).to(nb_bias.dtype)
+    elif norm_mode_id == 1:
+        D = 4.0 * nb
+        inv_std = torch.rsqrt((o * o).reshape(N, -1).mean(-1, keepdim=True).unsqueeze(-1) + float(eps))
+        xh = o * inv_std
+        w = nw.float().view(1, nb, 1)
+        dz = _dact(xh * w)
+        dxh = dz * w
+        s_dxh_xh = (dxh * xh).reshape(N, -1).sum(-1).view(N, 1, 1)
+        do = (dxh - xh * (s_dxh_xh / D)) * inv_std
+        dnw = (dz * xh).sum(dim=(0, 2)).reshape(nw.shape).to(nw.dtype)
+        dnb = torch.zeros_like(nb_bias)
+    else:
+        inv_std = torch.rsqrt((o * o).mean(-1, keepdim=True) + float(eps))
+        xh = o * inv_std
+        w = nw.float().view(1, nb, 1)
+        dz = _dact(xh * w)
+        dxh = dz * w
+        s_dxh_xh = (dxh * xh).mean(-1, keepdim=True)
+        do = (dxh - xh * s_dxh_xh) * inv_std
+        dnw = (dz * xh).sum(dim=(0, 2)).reshape(nw.shape).to(nw.dtype)
+        dnb = torch.zeros_like(nb_bias)
+
+    ds_out, dov_t = do[..., 0], do[..., 1:]
+    dfv = torch.einsum('kij,nki->nkj', Ro, dov_t)
+    dg0 = ds_out * hl[..., 0] + (dfv * v0).sum(-1)
+    dg1 = ds_out * hr[..., 0] + (dfv * v1).sum(-1)
+    dgl = torch.stack([dg0 * g0 * (1.0 - g0), dg1 * g1 * (1.0 - g1)], dim=1).to(g_logits.dtype)
+    dv0_t = g0.unsqueeze(-1) * dfv
+    dv1_t = g1.unsqueeze(-1) * dfv
+    dvl = torch.einsum('kij,nki->nkj', Rl, dv0_t)
+    dvr = torch.einsum('kij,nki->nkj', Rr, dv1_t)
+    dh_l = torch.cat([(g0 * ds_out).unsqueeze(-1), dvl], -1).to(h_l.dtype)
+    dh_r = torch.cat([(g1 * ds_out).unsqueeze(-1), dvr], -1).to(h_r.dtype)
+    dR_L = torch.einsum('nki,nkj->kij', dv0_t, hl[..., 1:]).to(R_L.dtype)
+    dR_R = torch.einsum('nki,nkj->kij', dv1_t, hr[..., 1:]).to(R_R.dtype)
+    dR_O = torch.einsum('nki,nkj->kij', dov_t, fv).to(R_O.dtype)
+    return dh_l, dh_r, dR_L, dR_R, dR_O, dgl, dnw, dnb
+
+
+def _node_norm_act_pair_v3_fwd_impl(pair_2d, R_L, R_R, R_O, g_logits, nw, nb_bias, norm_mode_id, act_on, eps):
+    N, two_d = pair_2d.shape
+    d = two_d // 2
+    nb = d // 4
+    h_l = pair_2d[:, :d].view(N, nb, 4)
+    h_r = pair_2d[:, d:].view(N, nb, 4)
+    return _node_norm_act_v3_fwd_impl(h_l, h_r, R_L, R_R, R_O, g_logits, nw, nb_bias, norm_mode_id, act_on, eps)
+
+
+def _node_norm_act_pair_v3_bwd_impl(pair_2d, R_L, R_R, R_O, g_logits, nw, nb_bias, gy, norm_mode_id, act_on, eps):
+    N, two_d = pair_2d.shape
+    d = two_d // 2
+    nb = d // 4
+    h_l = pair_2d[:, :d].view(N, nb, 4)
+    h_r = pair_2d[:, d:].view(N, nb, 4)
+    if triton_available() and pair_2d.is_cuda:
+        p_c = pair_2d if pair_2d.stride(1) == 1 else pair_2d.contiguous()
+        h_lc = p_c[:, :d].view(N, nb, 4)
+        h_rc = p_c[:, d:].view(N, nb, 4)
+        gyc = gy.contiguous() if gy.stride(-1) != 1 else gy
+        Rl = R_L.reshape(nb, 9).float().contiguous()
+        Rr = R_R.reshape(nb, 9).float().contiguous()
+        Ro = R_O.reshape(nb, 9).float().contiguous()
+        glc = g_logits.contiguous()
+        nwc = nw.float().contiguous()
+        nbc = nb_bias.float().contiguous()
+        dpair = torch.empty((N, two_d), device=pair_2d.device, dtype=pair_2d.dtype)
+        dh_lv = dpair[:, :d].view(N, nb, 4)
+        dh_rv = dpair[:, d:].view(N, nb, 4)
+        dgl = torch.empty((N, 2, nb), device=pair_2d.device, dtype=g_logits.dtype)
+        dov = torch.empty((N, nb, 3), device=pair_2d.device, dtype=torch.float32)
+        dv0 = torch.empty((N, nb, 3), device=pair_2d.device, dtype=torch.float32)
+        dv1 = torch.empty((N, nb, 3), device=pair_2d.device, dtype=torch.float32)
+        fv = torch.empty((N, nb, 3), device=pair_2d.device, dtype=torch.float32)
+        dz_out = torch.empty((N, nb, 4), device=pair_2d.device, dtype=torch.float32)
+        xh_out = torch.empty((N, nb, 4), device=pair_2d.device, dtype=torch.float32)
+        BLOCK_NB = triton.next_power_of_2(nb)
+        _node_norm_act_v3_bwd_kernel[(N,)](
+            h_lc, h_rc, Rl, Rr, Ro, glc, nwc, nbc, gyc,
+            dh_lv, dh_rv, dgl, dov, dv0, dv1, fv,
+            dz_out, xh_out,
+            h_lc.stride(0), h_rc.stride(0), gyc.stride(0), dpair.stride(0), dpair.stride(0),
+            nb, float(eps),
+            BLOCK_NB=BLOCK_NB, NORM_MODE=int(norm_mode_id), ACT_ON=int(bool(act_on)),
+            num_warps=4,
+        )
+        dR_L = torch.einsum('nki,nkj->kij', dv0, h_lc[..., 1:].float()).to(R_L.dtype)
+        dR_R = torch.einsum('nki,nkj->kij', dv1, h_rc[..., 1:].float()).to(R_R.dtype)
+        dR_O = torch.einsum('nki,nkj->kij', dov, fv).to(R_O.dtype)
+        dnw, dnb = _norm_bwd_grad_w(dz_out, xh_out, nw, nb_bias, norm_mode_id)
+        return dpair, dR_L, dR_R, dR_O, dgl, dnw, dnb
+    dh_l, dh_r, dR_L, dR_R, dR_O, dgl, dnw, dnb = _node_norm_act_v3_bwd_impl(
+        h_l, h_r, R_L, R_R, R_O, g_logits, nw, nb_bias, gy, norm_mode_id, act_on, eps)
+    dpair = torch.cat([dh_l.reshape(N, d), dh_r.reshape(N, d)], dim=-1)
+    return dpair, dR_L, dR_R, dR_O, dgl, dnw, dnb
+
+
+class FusedNodeNormActV3(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, h_l, h_r, R_L, R_R, R_O, g_logits, nw, nb_bias, norm_mode_id, act_on, eps):
+        out = _node_norm_act_v3_fwd_impl(h_l, h_r, R_L, R_R, R_O, g_logits, nw, nb_bias, norm_mode_id, act_on, eps)
+        ctx.save_for_backward(h_l, h_r, R_L, R_R, R_O, g_logits, nw, nb_bias)
+        ctx.meta = (norm_mode_id, act_on, eps)
+        return out
+
+    @staticmethod
+    def backward(ctx, gy):
+        h_l, h_r, R_L, R_R, R_O, g_logits, nw, nb_bias = ctx.saved_tensors
+        norm_mode_id, act_on, eps = ctx.meta
+        grads = _node_norm_act_v3_bwd_impl(
+            h_l, h_r, R_L, R_R, R_O, g_logits, nw, nb_bias, gy, norm_mode_id, act_on, eps)
+        return (*grads, None, None, None)
+
+
+class FusedNodeNormActPairV3(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, pair_2d, R_L, R_R, R_O, g_logits, nw, nb_bias, norm_mode_id, act_on, eps):
+        out = _node_norm_act_pair_v3_fwd_impl(
+            pair_2d, R_L, R_R, R_O, g_logits, nw, nb_bias, norm_mode_id, act_on, eps)
+        ctx.save_for_backward(pair_2d, R_L, R_R, R_O, g_logits, nw, nb_bias)
+        ctx.meta = (norm_mode_id, act_on, eps)
+        return out
+
+    @staticmethod
+    def backward(ctx, gy):
+        pair_2d, R_L, R_R, R_O, g_logits, nw, nb_bias = ctx.saved_tensors
+        norm_mode_id, act_on, eps = ctx.meta
+        grads = _node_norm_act_pair_v3_bwd_impl(
+            pair_2d, R_L, R_R, R_O, g_logits, nw, nb_bias, gy, norm_mode_id, act_on, eps)
+        return (*grads, None, None, None)
+
+
 class GDeltaTriton(torch.autograd.Function):
     @staticmethod
     def forward(ctx, k, v, a, bt):
@@ -829,10 +1895,126 @@ if _USE_CUSTOM_OP:
 
     def _gdelta_op(k, v, a, bt):
         return _gdelta_op_fn(k, v, a, bt)[0]
+
+    @torch.library.custom_op("opera::gdelta_v3", mutates_args=())
+    def _gdelta_v3_op_fn(k: Tensor, v: Tensor, a: Tensor, bt: Tensor
+                         ) -> tuple[Tensor, Tensor]:
+        return _gdelta_v3_fwd_impl(k, v, a, bt)
+
+    @_gdelta_v3_op_fn.register_fake
+    def _(k, v, a, bt):
+        B, T, H, P = k.shape
+        nck = max(1, (T + GDELTA_V3_CHUNK - 1) // GDELTA_V3_CHUNK)
+        return (k.new_empty(k.shape, dtype=torch.float32),
+                k.new_empty((B, nck, H, P, P), dtype=torch.float32))
+
+    @torch.library.custom_op("opera::gdelta_v3_bwd", mutates_args=())
+    def _gdelta_v3_bwd_op_fn(k: Tensor, v: Tensor, a: Tensor, bt: Tensor,
+                             Sck: Tensor, gr: Tensor
+                             ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        return _gdelta_v3_bwd_impl(k, v, a, bt, Sck, gr)
+
+    @_gdelta_v3_bwd_op_fn.register_fake
+    def _(k, v, a, bt, Sck, gr):
+        return (k.new_empty(k.shape, dtype=torch.float32),
+                v.new_empty(v.shape, dtype=torch.float32),
+                a.new_empty(a.shape, dtype=torch.float32),
+                bt.new_empty(bt.shape, dtype=torch.float32))
+
+    def _gdelta_v3_setup(ctx, inputs, output):
+        k, v, a, bt = inputs
+        _, Sck = output
+        ctx.save_for_backward(k, v, a, bt, Sck)
+
+    def _gdelta_v3_backward(ctx, gr, _dSck):
+        k, v, a, bt, Sck = ctx.saved_tensors
+        return _gdelta_v3_bwd_op_fn(k, v, a, bt, Sck, gr.float().contiguous())
+
+    _gdelta_v3_op_fn.register_autograd(_gdelta_v3_backward, setup_context=_gdelta_v3_setup)
+
+    def _gdelta_v3_op(k, v, a, bt):
+        return _gdelta_v3_op_fn(k, v, a, bt)[0]
+
+    @torch.library.custom_op("opera::fused_node_norm_act_v3", mutates_args=())
+    def _fused_node_norm_act_v3_op(
+        h_l: Tensor, h_r: Tensor, R_L: Tensor, R_R: Tensor, R_O: Tensor,
+        g_logits: Tensor, nw: Tensor, nb_bias: Tensor,
+        norm_mode_id: int, act_on: bool, eps: float,
+    ) -> Tensor:
+        return _node_norm_act_v3_fwd_impl(
+            h_l, h_r, R_L, R_R, R_O, g_logits, nw, nb_bias, norm_mode_id, act_on, eps)
+
+    @_fused_node_norm_act_v3_op.register_fake
+    def _(h_l, h_r, R_L, R_R, R_O, g_logits, nw, nb_bias, norm_mode_id, act_on, eps):
+        N, nb, _ = h_l.shape
+        return h_l.new_empty((N, 4 * nb))
+
+    @torch.library.custom_op("opera::fused_node_norm_act_v3_bwd", mutates_args=())
+    def _fused_node_norm_act_v3_bwd_op(
+        h_l: Tensor, h_r: Tensor, R_L: Tensor, R_R: Tensor, R_O: Tensor,
+        g_logits: Tensor, nw: Tensor, nb_bias: Tensor, gy: Tensor,
+        norm_mode_id: int, act_on: bool, eps: float,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        return _node_norm_act_v3_bwd_impl(
+            h_l, h_r, R_L, R_R, R_O, g_logits, nw, nb_bias, gy, norm_mode_id, act_on, eps)
+
+    @_fused_node_norm_act_v3_bwd_op.register_fake
+    def _(h_l, h_r, R_L, R_R, R_O, g_logits, nw, nb_bias, gy, norm_mode_id, act_on, eps):
+        return tuple(t.new_empty(t.shape) for t in (h_l, h_r, R_L, R_R, R_O, g_logits, nw, nb_bias))
+
+    def _node_v3_setup(ctx, inputs, output):
+        ctx.save_for_backward(*inputs[:8])
+        ctx.meta = inputs[8:]
+
+    def _node_v3_backward(ctx, gy):
+        grads = _fused_node_norm_act_v3_bwd_op(*ctx.saved_tensors, gy.contiguous(), *ctx.meta)
+        return (*grads, None, None, None)
+
+    _fused_node_norm_act_v3_op.register_autograd(_node_v3_backward, setup_context=_node_v3_setup)
+
+    @torch.library.custom_op("opera::fused_node_norm_act_pair_v3", mutates_args=())
+    def _fused_node_norm_act_pair_v3_op(
+        pair_2d: Tensor, R_L: Tensor, R_R: Tensor, R_O: Tensor,
+        g_logits: Tensor, nw: Tensor, nb_bias: Tensor,
+        norm_mode_id: int, act_on: bool, eps: float,
+    ) -> Tensor:
+        return _node_norm_act_pair_v3_fwd_impl(
+            pair_2d, R_L, R_R, R_O, g_logits, nw, nb_bias, norm_mode_id, act_on, eps)
+
+    @_fused_node_norm_act_pair_v3_op.register_fake
+    def _(pair_2d, R_L, R_R, R_O, g_logits, nw, nb_bias, norm_mode_id, act_on, eps):
+        N, two_d = pair_2d.shape
+        return pair_2d.new_empty((N, two_d // 2))
+
+    @torch.library.custom_op("opera::fused_node_norm_act_pair_v3_bwd", mutates_args=())
+    def _fused_node_norm_act_pair_v3_bwd_op(
+        pair_2d: Tensor, R_L: Tensor, R_R: Tensor, R_O: Tensor,
+        g_logits: Tensor, nw: Tensor, nb_bias: Tensor, gy: Tensor,
+        norm_mode_id: int, act_on: bool, eps: float,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        return _node_norm_act_pair_v3_bwd_impl(
+            pair_2d, R_L, R_R, R_O, g_logits, nw, nb_bias, gy, norm_mode_id, act_on, eps)
+
+    @_fused_node_norm_act_pair_v3_bwd_op.register_fake
+    def _(pair_2d, R_L, R_R, R_O, g_logits, nw, nb_bias, gy, norm_mode_id, act_on, eps):
+        return tuple(t.new_empty(t.shape) for t in (pair_2d, R_L, R_R, R_O, g_logits, nw, nb_bias))
+
+    def _node_pair_v3_setup(ctx, inputs, output):
+        ctx.save_for_backward(*inputs[:7])
+        ctx.meta = inputs[7:]
+
+    def _node_pair_v3_backward(ctx, gy):
+        grads = _fused_node_norm_act_pair_v3_bwd_op(*ctx.saved_tensors, gy.contiguous(), *ctx.meta)
+        return (*grads, None, None, None)
+
+    _fused_node_norm_act_pair_v3_op.register_autograd(_node_pair_v3_backward, setup_context=_node_pair_v3_setup)
 else:                                    # default: plain autograd.Function
     _fused_node_op = FusedNodeTriton.apply
     _fused_act_op = FusedActTriton.apply
     _gdelta_op = GDeltaTriton.apply
+    _gdelta_v3_op = GDeltaTritonV3.apply
+    _fused_node_norm_act_v3_op = FusedNodeNormActV3.apply
+    _fused_node_norm_act_pair_v3_op = FusedNodeNormActPairV3.apply
 
 
 def fused_node_triton(h_l, h_r, R_L, R_R, R_O, g):
@@ -851,6 +2033,26 @@ def gdelta_triton(k, v, a, bt):
     P in (4, 8, 16, 32); fp32 fallback elsewhere."""
     kc, vc, ac, btc = (x.float().contiguous() for x in (k, v, a, bt))
     return _gdelta_op(kc, vc, ac, btc)
+
+
+def gdelta_triton_v3(k, v, a, bt):
+    """Flash-OPERA chunk-32 WY Gated Delta-Rule kernel (tl.dot / zero Sbuf)."""
+    kc, vc, ac, btc = (x.float().contiguous() for x in (k, v, a, bt))
+    return _gdelta_v3_op(kc, vc, ac, btc)
+
+
+def fused_node_norm_act_triton_v3(h_l, h_r, R_L, R_R, R_O, g_logits, nw, nb_bias, norm_mode_id, act_on, eps):
+    """Flash-OPERA register-fused node + norm + act (trim_fusion_gate, g2=0)."""
+    return _fused_node_norm_act_v3_op(
+        h_l, h_r, R_L, R_R, R_O, g_logits, nw, nb_bias,
+        int(norm_mode_id), bool(act_on), float(eps))
+
+
+def fused_node_norm_act_pair_triton_v3(pair_2d, R_L, R_R, R_O, g_logits, nw, nb_bias, norm_mode_id, act_on, eps):
+    """Flash-OPERA register-fused pair_2d [N, 2d] node + norm + act."""
+    return _fused_node_norm_act_pair_v3_op(
+        pair_2d, R_L, R_R, R_O, g_logits, nw, nb_bias,
+        int(norm_mode_id), bool(act_on), float(eps))
 
 
 # ---------------------------------------------------------------------------
@@ -1134,6 +2336,93 @@ def _test():
             print("  (5b) Triton gdelta_triton P in (4,8,16,32) eager OK")
     else:
         print("  (5b) SKIPPED: no CUDA+triton on this machine")
+
+    # (6a) Flash-OPERA gdelta_triton_v3 CPU chunk-32 WY oracle vs gdelta_reference
+    e6a = 0.0
+    for P_t in (4, 8, 16, 32):
+        torch.manual_seed(17 + P_t)
+        kc = (torch.randn(2, 73, 3, P_t) * 0.25).requires_grad_(True)
+        vc = (torch.randn(2, 73, 3, P_t) * 0.5).requires_grad_(True)
+        ac_raw = torch.rand(2, 73, 3) * 0.8 + 0.1
+        ac_raw[:, 19, :] = 0.0  # test exact zero reset
+        ac = ac_raw.clone().requires_grad_(True)
+        bc = (torch.rand(2, 73, 3) * 0.85).requires_grad_(True)
+        r3 = gdelta_triton_v3(kc, vc, ac, bc)
+        (r3 * 1.1).sum().backward()
+        refs3 = [t.detach().clone().requires_grad_(True) for t in (kc, vc, ac, bc)]
+        rr3 = gdelta_reference(*refs3)
+        (rr3 * 1.1).sum().backward()
+        e6a = max(e6a, (r3.detach() - rr3.detach()).abs().max().item(),
+                  max((a.grad - b.grad).abs().max().item() for a, b in zip((kc, vc, ac, bc), refs3)))
+    assert e6a < 2e-5, f"gdelta_triton_v3 CPU err {e6a}"
+
+    # (6b) Flash-OPERA fused_node_norm_act_(_pair)_v3 CPU reference parity across norm modes
+    e6b = 0.0
+    for nm_id in (0, 1, 2):
+        for act_f in (True, False):
+            torch.manual_seed(29 + nm_id)
+            p2d = torch.randn(N, 2 * 4 * nb, requires_grad=True)
+            Rl_3 = R_L.float().clone().requires_grad_(True)
+            Rr_3 = R_R.float().clone().requires_grad_(True)
+            Ro_3 = (R_L + 0.3 * torch.randn(nb, 3, 3, dtype=torch.float64)).float().clone().requires_grad_(True)
+            gl_3 = torch.randn(N, 2, nb, requires_grad=True)
+            nw_3 = torch.randn(4 * nb if nm_id == 0 else nb, requires_grad=True)
+            nb_3 = torch.randn(4 * nb if nm_id == 0 else nb, requires_grad=True)
+            out_p = fused_node_norm_act_pair_triton_v3(p2d, Rl_3, Rr_3, Ro_3, gl_3, nw_3, nb_3, nm_id, act_f, 1e-5)
+            (out_p * 0.9).sum().backward()
+            t_ref = [t.detach().clone().requires_grad_(True) for t in (p2d, Rl_3, Rr_3, Ro_3, gl_3, nw_3, nb_3)]
+            d_l = 4 * nb
+            hl_r = t_ref[0][:, :d_l].view(N, nb, 4)
+            hr_r = t_ref[0][:, d_l:].view(N, nb, 4)
+            out_r = _node_norm_act_reference(hl_r, hr_r, *t_ref[1:], nm_id, act_f, 1e-5)
+            (out_r * 0.9).sum().backward()
+            e6b = max(e6b, (out_p.detach() - out_r.detach()).abs().max().item(),
+                      max(((a.grad if a.grad is not None else torch.zeros_like(b.grad))
+                           - (b.grad if b.grad is not None else torch.zeros_like(a.grad))).abs().max().item()
+                          for a, b in zip((p2d, Rl_3, Rr_3, Ro_3, gl_3, nw_3, nb_3), t_ref)))
+    assert e6b < 1e-5, f"fused_node_norm_act_pair_v3 err {e6b}"
+    print(f"  (6a/b) Flash-OPERA v3 CPU chunk-32 & fused-node oracle err ({e6a:.2e}, {e6b:.2e})")
+
+    if triton_available():
+        for P_t in (4, 8, 16, 32):
+            torch.manual_seed(37 + P_t)
+            kc = (torch.randn(2, 73, 4, P_t, device='cuda') * 0.25).requires_grad_(True)
+            vc = (torch.randn(2, 73, 4, P_t, device='cuda') * 0.5).requires_grad_(True)
+            ac_raw = torch.rand(2, 73, 4, device='cuda') * 0.8 + 0.1
+            ac_raw[:, 19, :] = 0.0
+            ac = ac_raw.clone().requires_grad_(True)
+            bc = (torch.rand(2, 73, 4, device='cuda') * 0.85).requires_grad_(True)
+            rc = gdelta_triton_v3(kc, vc, ac, bc)
+            (rc * 1.1).sum().backward()
+            refs_c = [t.detach().cpu().requires_grad_(True) for t in (kc, vc, ac, bc)]
+            rr = gdelta_reference(*refs_c)
+            (rr * 1.1).sum().backward()
+            ef = (rc.detach().cpu() - rr.detach()).abs().max().item()
+            eb = max((a.grad.cpu() - b.grad).abs().max().item()
+                     for a, b in zip((kc, vc, ac, bc), refs_c))
+            assert ef < 1e-4 and eb < 1e-3, f"v3 CUDA P={P_t}: ef={ef} eb={eb}"
+        for nm_id in (0, 1, 2):
+            torch.manual_seed(43 + nm_id)
+            p2d = torch.randn(N, 2 * 4 * nb, device='cuda', requires_grad=True)
+            Rl_g = R_L.float().to('cuda').detach().requires_grad_(True)
+            Rr_g = R_R.float().to('cuda').detach().requires_grad_(True)
+            Ro_g = (R_L + 0.3 * torch.randn(nb, 3, 3, dtype=torch.float64)).float().to('cuda').detach().requires_grad_(True)
+            gl_g = torch.randn(N, 2, nb, device='cuda', requires_grad=True)
+            nw_g = torch.randn(4 * nb if nm_id == 0 else nb, device='cuda', requires_grad=True)
+            nb_g = torch.randn(4 * nb if nm_id == 0 else nb, device='cuda', requires_grad=True)
+            out_g = fused_node_norm_act_pair_triton_v3(p2d, Rl_g, Rr_g, Ro_g, gl_g, nw_g, nb_g, nm_id, True, 1e-5)
+            (out_g * 0.9).sum().backward()
+            t_ref = [t.detach().cpu().requires_grad_(True) for t in (p2d, Rl_g, Rr_g, Ro_g, gl_g, nw_g, nb_g)]
+            hl_r = t_ref[0][:, :4 * nb].view(N, nb, 4)
+            hr_r = t_ref[0][:, 4 * nb:].view(N, nb, 4)
+            out_r = _node_norm_act_reference(hl_r, hr_r, *t_ref[1:], nm_id, True, 1e-5)
+            (out_r * 0.9).sum().backward()
+            ef = (out_g.detach().cpu() - out_r.detach()).abs().max().item()
+            eb = max(((a.grad.cpu() if a.grad is not None else torch.zeros_like(b.grad))
+                      - (b.grad if b.grad is not None else torch.zeros_like(a.grad.cpu()))).abs().max().item()
+                     for a, b in zip((p2d, Rl_g, Rr_g, Ro_g, gl_g, nw_g, nb_g), t_ref))
+            assert ef < 1e-4 and eb < 1e-3, f"v3 node norm={nm_id}: ef={ef} eb={eb}"
+        print("  (6c) Flash-OPERA v3 Triton CUDA gdelta & fused_node_norm_act OK")
     print("  ALL PASS")
 
 
