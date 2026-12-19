@@ -121,6 +121,8 @@ def main():
                    help='activation checkpointing mode ("layer" cuts deep/2k VRAM)')
     p.add_argument('--accum', type=int, default=1,
                    help='gradient accumulation micro-steps per optimizer update')
+    p.add_argument('--triton-v3', action='store_true',
+                   help='enable Flash-OPERA v3.1 Triton kernels on CUDA')
     args = p.parse_args()
 
     # ---- everything below up to train() is a pre-flight: fail in seconds,
@@ -138,11 +140,29 @@ def main():
         if len(pts) == 1:
             init_from = os.path.join(src, pts[0])
         elif len(pts) == 0 and args.allow_mid_ckpt:
-            mids = [f for f in os.listdir(src) if f.endswith('_train_ckpt.pt')]
-            if len(mids) != 1:
+            mids = sorted(f for f in os.listdir(src)
+                          if f.endswith('_train_ckpt.pt') and '_rank' not in f)
+            if len(mids) == 0:
                 sys.exit(f'{src}: expected one final or mid-run checkpoint, '
-                         f'found {mids or "none"}')
-            init_from = os.path.join(src, mids[0])
+                         f'found none')
+            if len(mids) == 1:
+                init_from = os.path.join(src, mids[0])
+            else:
+                import torch
+                best_step, best_path = -1, None
+                for mf in mids:
+                    mp = os.path.join(src, mf)
+                    try:
+                        st_m = torch.load(mp, map_location='cpu', weights_only=False)
+                        s_m = int(st_m.get('step', -1)) if isinstance(st_m, dict) else -1
+                        del st_m
+                    except Exception:
+                        continue
+                    if s_m > best_step:
+                        best_step, best_path = s_m, mp
+                if best_path is None:
+                    sys.exit(f'{src}: no readable *_train_ckpt.pt among {mids}')
+                init_from = best_path
             print(f'Branching from mid-run checkpoint: {init_from}', flush=True)
         else:
             sys.exit(f'{src}: expected exactly one final checkpoint, found '
@@ -250,6 +270,8 @@ def main():
         recipe['grad_checkpoint'] = args.grad_checkpoint
     if args.accum > 1:
         recipe['accum'] = args.accum
+    if args.triton_v3 and args.device == 'cuda':
+        recipe['use_triton_v3'] = True
     save_every = args.save_every
     if save_every and args.accum > 1 and save_every % args.accum != 0:
         save_every = ((save_every + args.accum - 1) // args.accum) * args.accum

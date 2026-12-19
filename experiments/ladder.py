@@ -256,6 +256,8 @@ def run(args):
             cmd += ['--grad-checkpoint', args.grad_checkpoint]
         if model == 'opera' and getattr(args, 'accum', None) is not None:
             cmd += ['--accum', str(args.accum)]
+        if model == 'opera' and getattr(args, 'triton_v3', False):
+            cmd += ['--triton-v3']
         if args.muon_lr_scale is not None:
             cmd += ['--muon-lr-scale', str(args.muon_lr_scale)]
         if getattr(args, 'max_lr_scale', None) is not None:
@@ -470,6 +472,8 @@ def main():
                    help='run only (opera): activation checkpointing mode')
     p.add_argument('--accum', type=int, default=None,
                    help='run only (opera): gradient accumulation micro-steps')
+    p.add_argument('--triton-v3', action='store_true',
+                   help='run only (opera): enable Flash-OPERA v3.1 Triton kernels')
     p.add_argument('--out', default=None, help='plot path (fit)')
     args = p.parse_args()
     if args.cmd in ('plan', 'run') and not args.pool:

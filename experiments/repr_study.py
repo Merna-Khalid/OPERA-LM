@@ -935,6 +935,8 @@ def main():
                    help='activation checkpointing mode')
     p.add_argument('--accum', type=int, default=None,
                    help='gradient accumulation micro-steps per optimizer update')
+    p.add_argument('--triton-v3', action='store_true',
+                   help='enable Flash-OPERA v3.1 Triton kernels on CUDA')
     args = p.parse_args()
 
     if args.device is None:
@@ -1033,6 +1035,8 @@ def main():
             recipe['grad_checkpoint'] = args.grad_checkpoint
         if args.accum is not None:
             recipe['accum'] = args.accum
+        if args.triton_v3 and args.device == 'cuda':
+            recipe['use_triton_v3'] = True
         eff_accum = recipe.get('accum', 1)
         save_every = args.save_every
         if save_every and eff_accum > 1 and save_every % eff_accum != 0:
