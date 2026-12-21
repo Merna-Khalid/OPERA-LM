@@ -53,6 +53,7 @@ after any change to this file, and on any GPU family you haven't
 verified against yet (fp16/bf16 tolerances in particular are untested).
 """
 import torch
+import torch.nn.functional as F
 
 from .metal_kernel import (_node_fwd_reference, _node_bwd_reference,
                            _fwd_reference)
@@ -2864,6 +2865,71 @@ def _test():
                           for a, b in zip((p2d, Rl_3, Rr_3, Ro_3, gl_3, nw_3, nb_3), t_ref)))
     assert e6b < 1e-5, f"fused_node_norm_act_pair_v3 err {e6b}"
     print(f"  (6a/b) Flash-OPERA v3 CPU chunk-32 & fused-node oracle err ({e6a:.2e}, {e6b:.2e})")
+
+    # (6d) Single-step decode CPU fallbacks (decode_node_v3_triton & decode_gdelta_step_triton)
+    torch.manual_seed(77)
+    nb_c = 16
+    d_c = 4 * nb_c
+    hl_c = torch.randn(d_c)
+    hr_c = torch.randn(d_c)
+    RL_c = (torch.eye(3).unsqueeze(0) + 0.1 * torch.randn(nb_c, 3, 3)).contiguous()
+    RR_c = (torch.eye(3).unsqueeze(0) + 0.1 * torch.randn(nb_c, 3, 3)).contiguous()
+    RO_c = (torch.eye(3).unsqueeze(0) + 0.1 * torch.randn(nb_c, 3, 3)).contiguous()
+    gl_c = torch.randn(2 * nb_c)
+    nw_c = torch.randn(d_c)
+    nb_b_c = torch.randn(d_c)
+    out_dc = decode_node_v3_triton(
+        hl_c, hr_c, RL_c.reshape(nb_c, 9), RR_c.reshape(nb_c, 9), RO_c.reshape(nb_c, 9),
+        gl_c, nw_c, nb_b_c, 1e-5,
+    )
+    out_dc_ref = _node_norm_act_reference(
+        hl_c.view(1, nb_c, 4), hr_c.view(1, nb_c, 4), RL_c, RR_c, RO_c,
+        gl_c.view(1, 2, nb_c), nw_c, nb_b_c, 0, True, 1e-5,
+    )
+    e6da = (out_dc - out_dc_ref).abs().max().item()
+    assert e6da < 2e-6, f"decode_node_v3_triton CPU err {e6da}"
+
+    H_c, P_c = 4, 8
+    e6db = 0.0
+    for is_l0 in (True, False):
+        S0_c = torch.randn(H_c, P_c, P_c) * 0.2
+        kp0_c = F.normalize(torch.randn(H_c, P_c), dim=-1)
+        yc_c = torch.randn(2 * H_c * P_c)
+        fg_c = torch.randn(H_c)
+        bg_c = torch.randn(H_c)
+        dl_c = torch.randn(H_c)
+        bb_c = torch.randn(H_c)
+        v0_ct = torch.randn(H_c, P_c)
+        v0_cr = v0_ct.clone()
+        gv0_c = torch.randn(H_c)
+        S_ct, kp_ct = S0_c.clone(), kp0_c.clone()
+        r_ct = decode_gdelta_step_triton(
+            S_ct, kp_ct, yc_c, fg_c, bg_c, dl_c, bb_c, 1.0,
+            v0_buf=v0_ct, gv0_logits=gv0_c, is_l0=is_l0,
+        )
+        S_cr, kp_cr = S0_c.clone(), kp0_c.clone()
+        kr_cr = yc_c[:H_c * P_c].view(H_c, P_c)
+        v_cr = yc_c[H_c * P_c:].view(H_c, P_c)
+        if is_l0:
+            v0_cr.copy_(v_cr)
+        else:
+            v_cr = v_cr + torch.sigmoid(gv0_c).unsqueeze(-1) * (v0_cr - v_cr)
+        k_cr = F.normalize(kr_cr, dim=-1)
+        a_cr = torch.sigmoid(fg_c + dl_c)
+        bt_cr = torch.sigmoid(bg_c + bb_c)
+        S_dec_cr = a_cr.view(H_c, 1, 1) * S_cr
+        vh_cr = torch.bmm(S_dec_cr, kp_cr.unsqueeze(-1)).squeeze(-1)
+        S_new_cr = S_dec_cr + torch.bmm((bt_cr.unsqueeze(-1) * (v_cr - vh_cr)).unsqueeze(-1), kp_cr.unsqueeze(-2))
+        r_cr = torch.bmm(S_new_cr, k_cr.unsqueeze(-1)).squeeze(-1).reshape(H_c * P_c)
+        e6db = max(
+            e6db,
+            (r_ct - r_cr).abs().max().item(),
+            (S_ct - S_new_cr).abs().max().item(),
+            (kp_ct - k_cr).abs().max().item(),
+            (v0_ct - v0_cr).abs().max().item(),
+        )
+    assert e6db < 2e-6, f"decode_gdelta_step_triton CPU err {e6db}"
+    print(f"  (6d) Single-step decode CPU fallbacks OK (node err {e6da:.2e}, gdelta err {e6db:.2e})")
 
     if triton_available():
         for P_t in (4, 8, 16, 32):
