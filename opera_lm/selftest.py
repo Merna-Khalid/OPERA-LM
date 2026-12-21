@@ -5645,6 +5645,127 @@ def test_flash_opera_triton_v3():
     print("  Flash-OPERA use_triton_v3 fwd/bwd parity PASS")
 
 
+def test_fast_decoder():
+    """Fast single-row OperaDecoder, cache_fold, fullgraph traceability, and CUDA Graph replay."""
+    from opera_lm.model import opera_v11_arch_kwargs, opera_gdelta_notree_arch_kwargs
+    prec = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision('highest')
+    try:
+        configs = [
+            ('v11', dict(vocab_size=259, d=64, num_layers=3, **opera_v11_arch_kwargs(64, 3))),
+            ('v10tok', dict(vocab_size=300, d=64, num_layers=2, **opera_v11_arch_kwargs(64, 2, token_mode=True))),
+            ('gdnotree', dict(vocab_size=259, d=64, num_layers=2, **opera_gdelta_notree_arch_kwargs(64, 2))),
+        ]
+        for tag, kw in configs:
+            torch.manual_seed(101 + len(tag))
+            m = OperaSpinorFenwickTree(**kw).eval()
+            T = 135
+            toks = torch.randint(3, kw['vocab_size'], (1, T))
+            with torch.no_grad():
+                full = m(toks, torch.tensor([T])).logits[-1][0]
+            d_leg = OperaDecoder(m, fast=False)
+            d_fst = OperaDecoder(m, fast=True, cache_fold=False)
+            d_fld = OperaDecoder(m, fast=True, cache_fold=True)
+            assert d_fst._fast is not None and d_fld._fast is not None, f"fast engine not active for {tag}"
+            ys_leg = [d_leg.append(int(t)) for t in toks[0]]
+            ys_fst = [d_fst.append(int(t)) for t in toks[0]]
+            ys_fld = [d_fld.append(int(t)) for t in toks[0]]
+            # Non-aliasing check on returned logit vectors across steps
+            assert not torch.equal(ys_fld[0], ys_fld[-1]), f"{tag}: logits aliased across appends"
+            y_leg = torch.stack(ys_leg)
+            y_fst = torch.stack(ys_fst)
+            y_fld = torch.stack(ys_fld)
+            e_full = (full - y_fld).abs().max().item()
+            e_leg = (y_leg - y_fst).abs().max().item()
+            e_fld = (y_fst - y_fld).abs().max().item()
+            assert e_full < 5e-6 and e_leg < 5e-6 and e_fld < 1e-6, (
+                f"fast decoder {tag} err: full={e_full:.2e} leg={e_leg:.2e} fld={e_fld:.2e}")
+            # Verify state_numel matches fold_cache accounting honestly
+            if tag != 'gdnotree':
+                assert d_fld.state_numel() > d_fst.state_numel()
+            else:
+                assert d_fld.state_numel() == d_fst.state_numel()
+            print(f"  fast decoder [{tag:8s}] fp32 parity OK (full={e_full:.2e}, leg={e_leg:.2e}, fold={e_fld:.2e})")
+
+        # bf16 parity on v11 (fast engine supports native bf16 weights directly; compare vs fp32 copy)
+        torch.manual_seed(202)
+        kw_bf = dict(vocab_size=259, d=64, num_layers=3, **opera_v11_arch_kwargs(64, 3))
+        m_bf = OperaSpinorFenwickTree(**kw_bf).eval().to(torch.bfloat16)
+        m_bf_ref = OperaSpinorFenwickTree(**kw_bf).eval()
+        m_bf_ref.load_state_dict({k: v.float() for k, v in m_bf.state_dict().items()})
+        toks_bf = torch.randint(3, 259, (1, 40))
+        d_bf_ref = OperaDecoder(m_bf_ref, fast=False)
+        d_bf_fld = OperaDecoder(m_bf, fast=True, cache_fold=True)
+        e_bf = max((d_bf_ref.append(int(t)) - d_bf_fld.append(int(t)).float()).abs().max().item()
+                   for t in toks_bf[0])
+        assert e_bf < 1e-1, f"fast decoder bf16 err {e_bf:.2e}"
+        print(f"  fast decoder [v11 bf16] parity OK (max err {e_bf:.2e})")
+
+        # Static-graph fullgraph=True traceability check across changing (token_id, p_hi)
+        if hasattr(torch, 'compile'):
+            torch.manual_seed(303)
+            m_tr = OperaSpinorFenwickTree(**kw_bf).eval()
+            d_tr = OperaDecoder(m_tr, fast=True, cache_fold=True)
+            d_ref = OperaDecoder(m_tr, fast=True, cache_fold=True)
+            # Warm to t=7 (3 bits set) so fold_buf has reusable entries at multiple indices
+            for t in (5, 9, 12, 33, 41, 77, 88):
+                d_tr.append(t)
+                d_ref.append(t)
+            # Check compiled _run_step_static(c=0, has_high=True) under fullgraph=True
+            comp_fn = torch.compile(d_tr._fast._run_step_static, fullgraph=True)
+            # Step 1 (n=8, actually c=3 has_high=False -> first push n=8, 9, 10)
+            with torch.no_grad():
+                for tok_v in (19, 27, 44):
+                    d_ref.append(tok_v)
+                    d_tr._fast._sync_from_decoder()
+                    n = d_tr.t + 1
+                    c = (n & -n).bit_length() - 1
+                    high = n & (n - 1)
+                    has_high = bool(high)
+                    p_hi = ((high & -high).bit_length() - 1) if has_high else 0
+                    d_tr._fast._step_meta_cpu[0] = tok_v
+                    d_tr._fast._step_meta_cpu[1] = p_hi
+                    d_tr._fast._step_meta_gpu.copy_(d_tr._fast._step_meta_cpu)
+                    if c == 0 and has_high:
+                        comp_fn(0, True)
+                    else:
+                        d_tr._fast._run_step_static(c, has_high)
+                    d_tr._fast._sync_views_to_decoder(n)
+                # Compare against d_ref at a fresh token where c=0, has_high=True
+                lg_ref = d_ref.append(61)
+                d_tr._fast._sync_from_decoder()
+                n = d_tr.t + 1
+                high = n & (n - 1)
+                d_tr._fast._step_meta_cpu[0] = 61
+                d_tr._fast._step_meta_cpu[1] = (high & -high).bit_length() - 1
+                d_tr._fast._step_meta_gpu.copy_(d_tr._fast._step_meta_cpu)
+                comp_fn(0, True)
+                d_tr._fast._sync_views_to_decoder(n)
+            e_fg = (lg_ref - d_tr._fast._logits_buf).abs().max().item()
+            assert e_fg < 5e-6, f"fullgraph _run_step_static err {e_fg:.2e}"
+            print(f"  fast decoder fullgraph=True traceability OK (err {e_fg:.2e})")
+
+        # Live CUDA Graph replay parity on GPU
+        if torch.cuda.is_available():
+            torch.manual_seed(404)
+            m_g = OperaSpinorFenwickTree(
+                vocab_size=259, d=64, num_layers=3, **opera_v11_arch_kwargs(64, 3)
+            ).cuda().eval()
+            toks_g = torch.randint(3, 259, (1, 135), device='cuda')
+            d_g_ref = OperaDecoder(m_g, fast=False)
+            d_g_cg = OperaDecoder(m_g, cuda_graph=True)
+            e_cg = max(
+                (d_g_ref.append(int(t)) - d_g_cg.append(int(t))).abs().max().item()
+                for t in toks_g[0]
+            )
+            assert e_cg < 2e-5, f"CUDA Graph decode parity err {e_cg:.2e}"
+            assert len(d_g_cg._fast._graphs) > 0, "No CUDA graphs captured"
+            print(f"  fast decoder CUDA Graph replay OK ({len(d_g_cg._fast._graphs)} graphs, err {e_cg:.2e})")
+    finally:
+        torch.set_float32_matmul_precision(prec)
+    print("  fast decoder test PASS")
+
+
 _ARMS = [
     test_scan_fold,
     test_spine_readout,
@@ -5722,6 +5843,7 @@ _ARMS = [
     test_v11_ablations,
     test_flagship_wsd_ckpt_and_minp,
     test_flash_opera_triton_v3,
+    test_fast_decoder,
 ]
 
 

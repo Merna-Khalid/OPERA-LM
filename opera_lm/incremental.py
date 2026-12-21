@@ -49,6 +49,788 @@ def fenwick_blocks_of(L):
     return blocks
 
 
+def _can_use_fast_engine(model):
+    """Strict guard selecting the canonical sheaf_seq/clean_split + gdelta family."""
+    if getattr(model, 'chunk_mode', 'none') != 'none':
+        return False
+    if getattr(model, 'pe_mode', 'none') != 'none':
+        return False
+    if getattr(model, 'head_mode', 'stream') != 'stream':
+        return False
+    bm = getattr(model, 'block_mode', 'coupled')
+    if bm not in ('sheaf_seq', 'clean_split'):
+        return False
+    if not getattr(model, 'peri_ln', False):
+        return False
+    if getattr(model, 'peri_cob_norm', None) is not None:
+        return False
+    if getattr(model, 'hmem_rule', 'hebbian') != 'gdelta':
+        return False
+    if getattr(model, 'hmem_nb', 0) <= 0:
+        return False
+    if getattr(model, 'hmem_decay', 'none') != 'gated':
+        return False
+    if getattr(model, 'hmem_forget_gate_down', None) is not None:
+        return False
+    if getattr(model, 'hmem_kda_decay', False):
+        return False
+    if getattr(model, 'hmem_key_src', 'current') != 'current':
+        return False
+    if getattr(model, 'hmem_q_proj', None) is not None:
+        return False
+    if getattr(model, 'hmem_q_head', None) is not None:
+        return False
+    if getattr(model, 'hmem_lattice', False):
+        return False
+    if getattr(model, 'hmem_cms', None) is not None:
+        return False
+    if getattr(model, 'hmem_og', None) is not None:
+        return False
+    if getattr(model, 'hmem_og_gate_up', None) is not None:
+        return False
+    if getattr(model, 'hmem_rank', 0) != 0:
+        return False
+    if getattr(model, 'peri_mem_norm', None) is not None:
+        return False
+    if getattr(model, 'hmem_head_norm', False):
+        return False
+    if getattr(model, 'ffn_in', None) is None:
+        return False
+    if getattr(model, 'ffn_type', 'swiglu') != 'swiglu':
+        return False
+    if getattr(model, 'ffn_conv_w', None) is not None:
+        return False
+    if getattr(model, 'ctx_trace_g', None) is not None:
+        return False
+    if getattr(model, 'mem_mode', 'none') != 'none':
+        return False
+    if getattr(model, 'tree_branch_gain', None) is not None:
+        return False
+    ds_mode = getattr(model, 'dense_stream', False)
+    if ds_mode not in (False, True, 'convex'):
+        return False
+    if getattr(model, 'tree_mode', 'on') != 'off':
+        if getattr(model, 'node_product', 'quat') != 'none':
+            return False
+        if not getattr(model, 'trim_fusion_gate', False):
+            return False
+        if getattr(model, 'lock_mode', 'none') != 'none':
+            return False
+        if getattr(model, 'norm_mode', 'layer') != 'layer':
+            return False
+        if getattr(model, 'act_mode', 'tanh') != 'tanh':
+            return False
+        if getattr(model, 'state_tie', False):
+            return False
+        if model.d != model.d_model:
+            return False
+        if getattr(model, 'tree_in', None) is not None:
+            return False
+        if getattr(model, 'tree_out', None) is not None:
+            return False
+        if getattr(model, 'tree_disent_up', None) is not None:
+            return False
+        if getattr(model, 'tree_lattice', False):
+            return False
+        if getattr(model, 'fold_theta', None) is not None:
+            return False
+        if getattr(model, 'fold_h0', None) is not None:
+            return False
+        if getattr(model, 'fold_gate_bias', None) is not None:
+            return False
+        if getattr(model, 'fold_join_gain', None) is not None:
+            return False
+        if getattr(model, 'readout_mode', 'none') != 'none':
+            return False
+        if getattr(model, 'fenwick_attn_heads', 0) != 0:
+            return False
+        if getattr(model, 'fenwick_loglin', False):
+            return False
+        if getattr(model, 'fusion_gate_fold', None) is not None:
+            return False
+        if getattr(model, 'quat_fold', None) is not None:
+            return False
+        if getattr(model, 'node_mix_up', None) is not None:
+            return False
+        if getattr(model, 'res_logit', None) is not None:
+            return False
+        if getattr(model, 'lc_U', None) is not None:
+            return False
+        if getattr(model, 'fold_innov_up', None) is not None:
+            return False
+        if getattr(model, 'homeo_mode', 'off') not in ('off', 'none'):
+            return False
+    return True
+
+
+class _FastStepEngine:
+    """Fused, zero-allocation single-step decode engine for OperaDecoder.
+
+    Eliminates per-call Python dispatch overhead via:
+      1. Pre-packed read-only fused linear projections & transposed conv weights.
+      2. Optional O(1)-carry Fenwick prefix fold caching (`cache_fold=True`).
+      3. Static-address tensor buffers + optional fused Triton single-step
+         kernels on CUDA.
+      4. Optional per-carry-depth `torch.cuda.CUDAGraph` capture & replay
+         keyed on `(ctz(t+1), has_high)`.
+    """
+
+    def __init__(self, dec, cache_fold=False, cuda_graph=False):
+        self.dec = dec
+        m = dec.model
+        self.m = m
+        self.dev = dec.device
+        self.is_cuda = (self.dev.type == 'cuda')
+        self.cache_fold = bool(cache_fold) and (getattr(m, 'tree_mode', 'on') != 'off')
+        self.use_cuda_graph = bool(cuda_graph) and self.is_cuda
+        self.L = m.num_layers
+        self.d = m.d_model
+        self.nb = m.nb
+        self.H = m.hmem_nb
+        self.P = m.hmem_delta_p
+        self.D = self.H * self.P
+        self.tree_on = (getattr(m, 'tree_mode', 'on') != 'off')
+        self.sheaf_seq = (m.block_mode == 'sheaf_seq')
+        self.has_stem = (getattr(m, 'byte_stem_dim', 0) > 0)
+        self.has_sconv = (getattr(m, 'stream_conv_w', None) is not None)
+        self.has_hconv = (getattr(m, 'hmem_conv', 0) > 0)
+        self.has_v0 = bool(getattr(m, 'hmem_v0_lerp', False))
+        self.ds_mode = getattr(m, 'dense_stream', False)
+        self.has_triton = False
+        self._decode_node_v3 = None
+        self._decode_gdelta_step = None
+        if self.is_cuda:
+            try:
+                from .triton_kernel import (
+                    triton_available,
+                    decode_node_v3_triton,
+                    decode_gdelta_step_triton,
+                )
+                if triton_available():
+                    self.has_triton = True
+                    self._decode_node_v3 = decode_node_v3_triton
+                    self._decode_gdelta_step = decode_gdelta_step_triton
+            except Exception:
+                self.has_triton = False
+
+        dtype = m.word_emb.weight.dtype
+        self.dtype = dtype
+
+        # Pre-pack read-only fused weights & kernel-ready contiguous tensors
+        self.R_LR_T = []
+        self.R_O_T = []
+        self.Rl_flat = []
+        self.Rr_flat = []
+        self.Ro_flat = []
+        self.fg_W = []
+        self.fg_b = []
+        self.comp_nw_f = []
+        self.comp_nb_f = []
+        self.comp_eps = []
+        self.mix_cob_W = []
+        self.hmem_fused_W = []
+        self.hmem_conv_wt = []
+        self.sconv_wt = []
+        self.ds_w = []
+        self.rv = m.hmem_v0_rank if self.has_v0 else 0
+        self.beta_max = float(m.hmem_delta_beta_max)
+        with torch.no_grad():
+            for l in range(self.L):
+                if self.tree_on:
+                    RL, RR, RO = dec.rots[l]
+                    self.R_LR_T.append(
+                        torch.cat([RL.transpose(-1, -2), RR.transpose(-1, -2)], dim=0)
+                        .to(dtype=dtype).contiguous())
+                    self.R_O_T.append(RO.transpose(-1, -2).to(dtype=dtype).contiguous())
+                    self.Rl_flat.append(RL.reshape(self.nb, 9).float().contiguous())
+                    self.Rr_flat.append(RR.reshape(self.nb, 9).float().contiguous())
+                    self.Ro_flat.append(RO.reshape(self.nb, 9).float().contiguous())
+                    self.fg_W.append(m.fusion_gate[l].weight)
+                    self.fg_b.append(m.fusion_gate[l].bias)
+                    ln = m.comp_norm[l]
+                    self.comp_nw_f.append(ln.weight.float().contiguous())
+                    self.comp_nb_f.append(ln.bias.float().contiguous())
+                    self.comp_eps.append(float(ln.eps))
+                if self.sheaf_seq:
+                    self.mix_cob_W.append(
+                        torch.cat([m.mix_out[l].weight, m.sheaf_cob[l].weight], dim=1).contiguous())
+                else:
+                    self.mix_cob_W.append(m.mix_out[l].weight)
+                ws = [
+                    m.hmem_k[l].weight,
+                    m.hmem_v[l].weight,
+                    m.hmem_forget_gate[l].weight,
+                    m.hmem_beta_gate[l].weight,
+                ]
+                if self.has_v0 and l > 0:
+                    ws.append(m.hmem_v0_gate_down[l - 1].weight)
+                self.hmem_fused_W.append(torch.cat(ws, dim=0).contiguous())
+                if self.has_hconv:
+                    self.hmem_conv_wt.append(m.hmem_conv_w[l].float().t().contiguous())
+                if self.has_sconv:
+                    self.sconv_wt.append(m.stream_conv_w[l].float().t().contiguous())
+                if self.ds_mode and l > 0:
+                    raw_ds = m.dense_alpha[l - 1].float()
+                    self.ds_w.append(
+                        torch.softmax(raw_ds, dim=0) if self.ds_mode == 'convex' else raw_ds)
+            if self.has_stem:
+                self.bstem_wu_t = m.byte_stem_conv_u.float().t().contiguous()
+                self.bstem_wv_t = m.byte_stem_conv_v.float().t().contiguous()
+
+        # Static-address metadata & scratch buffers (CUDA-Graph safe)
+        self._step_meta_gpu = torch.zeros(2, dtype=torch.long, device=self.dev)
+        self._step_meta_cpu = torch.zeros(2, dtype=torch.long)
+        if self.is_cuda:
+            try:
+                self._step_meta_cpu = self._step_meta_cpu.pin_memory()
+            except Exception:
+                pass
+        self._max_levels = 20
+        self._pend_buf = torch.zeros(self.L, self._max_levels, self.d, dtype=dtype, device=self.dev)
+        self._fold_buf = (
+            torch.zeros(self.L, self._max_levels, self.d, dtype=dtype, device=self.dev)
+            if self.cache_fold else None)
+        self._pair_buf = torch.empty(2 * self.d, dtype=dtype, device=self.dev)
+        self._node_out_buf = torch.empty(1, self.d, dtype=dtype, device=self.dev)
+        self._v0_buf = torch.zeros(self.H, self.P, dtype=torch.float32, device=self.dev)
+        self._r_buf = torch.empty(self.D, dtype=torch.float32, device=self.dev)
+        self._logits_buf = torch.empty(m.head.out_features, dtype=dtype, device=self.dev)
+        self._graphs = {}
+        self._capture_stream = torch.cuda.Stream(device=self.dev) if self.use_cuda_graph else None
+        self._synced_t = -1
+        self._ensure_conv_buffers()
+
+    def reset(self):
+        self._pend_buf.zero_()
+        if self._fold_buf is not None:
+            self._fold_buf.zero_()
+        self._v0_buf.zero_()
+        self._ensure_conv_buffers()
+        self._synced_t = 0
+        self.dec.fold_cache = [[] for _ in range(self.L)] if self.cache_fold else None
+
+    def _grow_levels(self, new_max):
+        extra = new_max - self._max_levels
+        if extra <= 0:
+            return
+        z = torch.zeros(self.L, extra, self.d, dtype=self.dtype, device=self.dev)
+        self._pend_buf = torch.cat([self._pend_buf, z], dim=1)
+        if self._fold_buf is not None:
+            self._fold_buf = torch.cat([self._fold_buf, z.clone()], dim=1)
+        self._max_levels = new_max
+        self._graphs.clear()
+
+    def _ensure_conv_buffers(self):
+        d = self.dec
+        m = self.m
+        if self.has_stem:
+            ds = m.byte_stem_dim
+            if d.bstem_uhist is None:
+                d.bstem_uhist = torch.zeros(
+                    m.byte_stem_conv_u.shape[1], ds, dtype=torch.float32, device=self.dev)
+            if d.bstem_vhist is None:
+                d.bstem_vhist = torch.zeros(
+                    m.byte_stem_conv_v.shape[1], ds, dtype=torch.float32, device=self.dev)
+        if self.has_sconv:
+            Ks = m.stream_conv_w[0].shape[1]
+            for l in range(self.L):
+                if d.sconv_hist[l] is None:
+                    d.sconv_hist[l] = torch.zeros(
+                        Ks, self.d, dtype=torch.float32, device=self.dev)
+        if self.has_hconv:
+            Kh = m.hmem_conv_w[0].shape[1]
+            Ch = m.hmem_conv_w[0].shape[0]
+            for l in range(self.L):
+                if d.hmem_yhist[l] is None:
+                    d.hmem_yhist[l] = torch.zeros(
+                        Kh, Ch, dtype=torch.float32, device=self.dev)
+        if self.sheaf_seq:
+            for l in range(self.L):
+                if d.sheaf_prev_prefix[l].dtype != self.dtype:
+                    d.sheaf_prev_prefix[l] = d.sheaf_prev_prefix[l].to(self.dtype)
+
+    def _compose_vec(self, h_l, h_r, l):
+        self._pair_buf[:self.d].copy_(h_l)
+        self._pair_buf[self.d:].copy_(h_r)
+        g_logits = F.linear(self._pair_buf, self.fg_W[l], self.fg_b[l])
+        if self.has_triton:
+            self._decode_node_v3(
+                h_l, h_r,
+                self.Rl_flat[l], self.Rr_flat[l], self.Ro_flat[l],
+                g_logits, self.comp_nw_f[l], self.comp_nb_f[l], self.comp_eps[l],
+                out_buf=self._node_out_buf,
+            )
+            return self._node_out_buf[0].clone()
+        g = torch.sigmoid(g_logits).view(2, self.nb)
+        hl4 = h_l.view(self.nb, 4)
+        hr4 = h_r.view(self.nb, 4)
+        v_in = torch.cat([hl4[:, 1:], hr4[:, 1:]], dim=0).unsqueeze(1)
+        v_rot = torch.bmm(v_in, self.R_LR_T[l]).squeeze(1)
+        v0, v1 = v_rot[:self.nb], v_rot[self.nb:]
+        g0, g1 = g[0], g[1]
+        fs = g0 * hl4[:, 0] + g1 * hr4[:, 0]
+        fv_in = (g0.unsqueeze(-1) * v0 + g1.unsqueeze(-1) * v1).unsqueeze(1)
+        fv = torch.bmm(fv_in, self.R_O_T[l]).squeeze(1)
+        p = torch.cat([fs.unsqueeze(-1), fv], dim=-1).reshape(self.d)
+        z = F.layer_norm(p.float(), (self.d,), self.comp_nw_f[l], self.comp_nb_f[l], self.comp_eps[l])
+        return (torch.tanh(z) + 0.1 * z).to(self.dtype)
+
+    def _sync_from_decoder(self):
+        dec = self.dec
+        t = dec.t
+        if t + 1 >= (1 << self._max_levels):
+            self._grow_levels(max(self._max_levels + 4, (t + 1).bit_length() + 2))
+        self._ensure_conv_buffers()
+        if self._synced_t == t:
+            return
+        # External reset or seek_opera() happened: mirror pend (and fold_cache) into static buffers.
+        self._pend_buf.zero_()
+        if self._fold_buf is not None:
+            self._fold_buf.zero_()
+        if self.tree_on:
+            for l in range(self.L):
+                p_list = dec.pend[l]
+                for k, v in enumerate(p_list):
+                    if v is not None and k < self._max_levels:
+                        self._pend_buf[l, k].copy_(v)
+                if self.cache_fold:
+                    fc_list = getattr(dec, 'fold_cache', None)
+                    copied = False
+                    if fc_list is not None and len(fc_list) == self.L:
+                        for k, v in enumerate(fc_list[l]):
+                            if v is not None and k < self._max_levels:
+                                self._fold_buf[l, k].copy_(v)
+                                copied = True
+                    if not copied and t > 0:
+                        acc = None
+                        for lvl in range(t.bit_length() - 1, -1, -1):
+                            if (t >> lvl) & 1:
+                                blk = self._pend_buf[l, lvl]
+                                acc = blk if acc is None else self._compose_vec(acc, blk, l)
+                                self._fold_buf[l, lvl].copy_(acc)
+        self._synced_t = t
+
+    def _sync_views_to_decoder(self, n):
+        dec = self.dec
+        if self.tree_on:
+            bl = n.bit_length()
+            for l in range(self.L):
+                p_row = [self._pend_buf[l, k] if ((n >> k) & 1) else None for k in range(bl)]
+                dec.pend[l] = p_row
+                dec.count[l] = [n >> k for k in range(bl)]
+                dec.last_raw[l] = [None] * bl
+                if self.cache_fold:
+                    # Only bits strictly below MSB carry forward as reusable left folds
+                    msb = bl - 1
+                    dec.fold_cache[l] = [
+                        self._fold_buf[l, k] if (k < msb and ((n >> k) & 1)) else None
+                        for k in range(bl)
+                    ]
+        dec.t = n
+        dec.chunk_pos = n
+        self._synced_t = n
+
+    @staticmethod
+    def _shift_hist_inplace(buf, new_row):
+        K = buf.shape[0]
+        for idx in range(K - 1, 0, -1):
+            buf[idx].copy_(buf[idx - 1])
+        buf[0].copy_(new_row)
+
+    def _run_step_static(self, c, has_high):
+        """Graph-capturable forward pass using only static addresses & Python ints (c, has_high)."""
+        m = self.m
+        dec = self.dec
+        d = self.d
+        D, H, P = self.D, self.H, self.P
+
+        # Dynamic token embedding lookup (no Python int baked into CUDA graph)
+        x = m.word_emb.weight.index_select(0, self._step_meta_gpu[0:1]).squeeze(0)
+
+        if self.has_stem:
+            es = F.rms_norm(x, (d,), m.byte_stem_norm.weight, m.byte_stem_norm.eps)
+            us, vs = F.linear(
+                es, m.byte_stem_in.weight, getattr(m.byte_stem_in, 'bias', None)
+            ).chunk(2, dim=-1)
+            self._shift_hist_inplace(dec.bstem_uhist, us)
+            uc = (us.float() + (dec.bstem_uhist * self.bstem_wu_t).sum(0)).to(us.dtype)
+            self._shift_hist_inplace(dec.bstem_vhist, vs)
+            vc = (vs.float() + (dec.bstem_vhist * self.bstem_wv_t).sum(0)).to(vs.dtype)
+            st_o = F.linear(
+                F.silu(uc) * vc, m.byte_stem_out.weight, getattr(m.byte_stem_out, 'bias', None)
+            )
+            x = x + F.rms_norm(st_o, (d,), m.peri_stem_norm.weight, m.peri_stem_norm.eps)
+
+        shist = [x] if self.ds_mode else None
+        for l in range(self.L):
+            if self.ds_mode and l > 0:
+                w = self.ds_w[l - 1].to(x.dtype)
+                acc_ds = w[0] * shist[0]
+                for j in range(1, l + 1):
+                    acc_ds = acc_ds + w[j] * shist[j]
+                x = acc_ds
+
+            if self.has_sconv:
+                sc = dec.sconv_hist[l]
+                self._shift_hist_inplace(sc, x)
+                x = (x.float() + (sc * self.sconv_wt[l]).sum(0)).to(x.dtype)
+
+            if m.tree_in_norm is not None:
+                leaf = F.layer_norm(
+                    x, (d,), m.tree_in_norm[l].weight, m.tree_in_norm[l].bias, m.tree_in_norm[l].eps
+                )
+            else:
+                leaf = x
+
+            if self.tree_on:
+                ins = leaf
+                for k in range(c):
+                    ins = self._compose_vec(self._pend_buf[l, k], ins, l)
+                self._pend_buf[l, c].copy_(ins)
+                if has_high:
+                    prev_fold = self._fold_buf[l].index_select(0, self._step_meta_gpu[1:2]).squeeze(0)
+                    prefix = self._compose_vec(prev_fold, ins, l)
+                else:
+                    prefix = ins
+                self._fold_buf[l, c].copy_(prefix)
+            else:
+                prefix = leaf
+
+            if self.sheaf_seq:
+                prev_p = dec.sheaf_prev_prefix[l]
+                diff = leaf - prev_p
+                prev_p.copy_(prefix)
+                self._pair_buf[:d].copy_(prefix)
+                self._pair_buf[d:].copy_(diff)
+                fr = F.linear(self._pair_buf, self.mix_cob_W[l])
+                x = x + F.rms_norm(fr, (d,), m.peri_tree_norm[l].weight, m.peri_tree_norm[l].eps)
+                xh = F.rms_norm(x, (d,), m.hmem_frame_norm[l].weight, m.hmem_frame_norm[l].eps)
+            else:
+                xh = leaf if getattr(m, 'hmem_in_norm', False) else x
+
+            proj = F.linear(xh, self.hmem_fused_W[l])
+            kv_raw = proj[:2 * D]
+            fg_raw = proj[2 * D:2 * D + H]
+            bg_raw = proj[2 * D + H:2 * D + 2 * H]
+            if self.has_hconv:
+                yh = dec.hmem_yhist[l]
+                self._shift_hist_inplace(yh, kv_raw)
+                yc = (kv_raw.float() + (yh * self.hmem_conv_wt[l]).sum(0)).to(kv_raw.dtype)
+            else:
+                yc = kv_raw
+
+            gv0_logits = None
+            if self.has_v0 and l > 0:
+                gv0_logits = F.linear(
+                    proj[2 * D + 2 * H:],
+                    m.hmem_v0_gate_up[l - 1].weight,
+                    getattr(m.hmem_v0_gate_up[l - 1], 'bias', None),
+                )
+
+            if self.has_triton:
+                self._decode_gdelta_step(
+                    dec.hmem_M[l], dec.hmem_kprev[l], yc, fg_raw, bg_raw,
+                    m.hmem_decay_logit[l], m.hmem_beta_gate[l].bias, self.beta_max,
+                    v0_buf=self._v0_buf if self.has_v0 else None,
+                    gv0_logits=gv0_logits,
+                    is_l0=(l == 0),
+                    r_out=self._r_buf,
+                )
+                r_vec = self._r_buf
+            else:
+                kr_f = yc[:D].float().view(H, P)
+                v = yc[D:].float().view(H, P)
+                if self.has_v0:
+                    if l == 0:
+                        self._v0_buf.copy_(v)
+                    else:
+                        gv0 = torch.sigmoid(gv0_logits.float())
+                        v = v + gv0.unsqueeze(-1) * (self._v0_buf - v)
+                k = F.normalize(kr_f, dim=-1)
+                a = torch.sigmoid(fg_raw.float() + m.hmem_decay_logit[l].float())
+                bt = self.beta_max * torch.sigmoid(bg_raw.float() + m.hmem_beta_gate[l].bias.float())
+                S = dec.hmem_M[l]
+                kp = dec.hmem_kprev[l]
+                S_dec = a.view(H, 1, 1) * S
+                v_hat = torch.bmm(S_dec, kp.unsqueeze(-1)).squeeze(-1)
+                S_new = S_dec + torch.bmm((bt.unsqueeze(-1) * (v - v_hat)).unsqueeze(-1), kp.unsqueeze(-2))
+                S.copy_(S_new)
+                kp.copy_(k)
+                r_vec = torch.bmm(S_new, k.unsqueeze(-1)).squeeze(-1).reshape(D)
+
+            rn = F.layer_norm(
+                r_vec, (D,),
+                m.hmem_norm[l].weight.float(),
+                m.hmem_norm[l].bias.float(),
+                m.hmem_norm[l].eps,
+            ).to(prefix.dtype)
+            mo = (m.hmem_gain[l] * F.linear(
+                rn, m.hmem_o[l].weight, getattr(m.hmem_o[l], 'bias', None)
+            )).to(prefix.dtype)
+
+            if self.sheaf_seq:
+                x = x + F.rms_norm(mo, (d,), m.peri_mix_norm[l].weight, m.peri_mix_norm[l].eps)
+            else:
+                mix = F.rms_norm(
+                    F.linear(prefix, self.mix_cob_W[l]),
+                    (d,), m.peri_tree_norm[l].weight, m.peri_tree_norm[l].eps,
+                ) + mo
+                x = x + F.rms_norm(mix, (d,), m.peri_mix_norm[l].weight, m.peri_mix_norm[l].eps)
+
+            xf = F.layer_norm(x, (d,), m.ffn_norm[l].weight, m.ffn_norm[l].bias, m.ffn_norm[l].eps)
+            fu, fv = F.linear(xf, m.ffn_in[l].weight, getattr(m.ffn_in[l], 'bias', None)).chunk(2, dim=-1)
+            fo = F.linear(F.silu(fu) * fv, m.ffn_out[l].weight, getattr(m.ffn_out[l], 'bias', None))
+            x = x + F.rms_norm(fo, (d,), m.peri_ffn_norm[l].weight, m.peri_ffn_norm[l].eps)
+            if shist is not None:
+                shist.append(x)
+
+        sn = m.stream_norm[-1]
+        head_in = F.layer_norm(x, (d,), sn.weight, sn.bias, sn.eps)
+        lg = F.linear(head_in, m.head.weight, getattr(m.head, 'bias', None))
+        if m.logit_scale is not None:
+            lg = lg * m.logit_scale
+        self._logits_buf.copy_(lg)
+
+    def _run_step_eager_nofold(self, tid, n, c):
+        """Eager step path when cache_fold=False (zero fold-cache state overhead)."""
+        m = self.m
+        dec = self.dec
+        d = self.d
+        D, H, P = self.D, self.H, self.P
+        x = m.word_emb.weight[tid]
+
+        if self.has_stem:
+            es = F.rms_norm(x, (d,), m.byte_stem_norm.weight, m.byte_stem_norm.eps)
+            us, vs = F.linear(
+                es, m.byte_stem_in.weight, getattr(m.byte_stem_in, 'bias', None)
+            ).chunk(2, dim=-1)
+            self._shift_hist_inplace(dec.bstem_uhist, us)
+            uc = (us.float() + (dec.bstem_uhist * self.bstem_wu_t).sum(0)).to(us.dtype)
+            self._shift_hist_inplace(dec.bstem_vhist, vs)
+            vc = (vs.float() + (dec.bstem_vhist * self.bstem_wv_t).sum(0)).to(vs.dtype)
+            st_o = F.linear(
+                F.silu(uc) * vc, m.byte_stem_out.weight, getattr(m.byte_stem_out, 'bias', None)
+            )
+            x = x + F.rms_norm(st_o, (d,), m.peri_stem_norm.weight, m.peri_stem_norm.eps)
+
+        shist = [x] if self.ds_mode else None
+        bl = n.bit_length()
+        for l in range(self.L):
+            if self.ds_mode and l > 0:
+                w = self.ds_w[l - 1].to(x.dtype)
+                acc_ds = w[0] * shist[0]
+                for j in range(1, l + 1):
+                    acc_ds = acc_ds + w[j] * shist[j]
+                x = acc_ds
+
+            if self.has_sconv:
+                sc = dec.sconv_hist[l]
+                self._shift_hist_inplace(sc, x)
+                x = (x.float() + (sc * self.sconv_wt[l]).sum(0)).to(x.dtype)
+
+            if m.tree_in_norm is not None:
+                leaf = F.layer_norm(
+                    x, (d,), m.tree_in_norm[l].weight, m.tree_in_norm[l].bias, m.tree_in_norm[l].eps
+                )
+            else:
+                leaf = x
+
+            if self.tree_on:
+                ins = leaf
+                for k in range(c):
+                    ins = self._compose_vec(self._pend_buf[l, k], ins, l)
+                self._pend_buf[l, c].copy_(ins)
+                acc = None
+                for lvl in range(bl - 1, -1, -1):
+                    if (n >> lvl) & 1:
+                        blk = self._pend_buf[l, lvl]
+                        acc = blk if acc is None else self._compose_vec(acc, blk, l)
+                prefix = acc
+            else:
+                prefix = leaf
+
+            if self.sheaf_seq:
+                prev_p = dec.sheaf_prev_prefix[l]
+                diff = leaf - prev_p
+                prev_p.copy_(prefix)
+                self._pair_buf[:d].copy_(prefix)
+                self._pair_buf[d:].copy_(diff)
+                fr = F.linear(self._pair_buf, self.mix_cob_W[l])
+                x = x + F.rms_norm(fr, (d,), m.peri_tree_norm[l].weight, m.peri_tree_norm[l].eps)
+                xh = F.rms_norm(x, (d,), m.hmem_frame_norm[l].weight, m.hmem_frame_norm[l].eps)
+            else:
+                xh = leaf if getattr(m, 'hmem_in_norm', False) else x
+
+            proj = F.linear(xh, self.hmem_fused_W[l])
+            kv_raw = proj[:2 * D]
+            fg_raw = proj[2 * D:2 * D + H]
+            bg_raw = proj[2 * D + H:2 * D + 2 * H]
+            if self.has_hconv:
+                yh = dec.hmem_yhist[l]
+                self._shift_hist_inplace(yh, kv_raw)
+                yc = (kv_raw.float() + (yh * self.hmem_conv_wt[l]).sum(0)).to(kv_raw.dtype)
+            else:
+                yc = kv_raw
+
+            gv0_logits = None
+            if self.has_v0 and l > 0:
+                gv0_logits = F.linear(
+                    proj[2 * D + 2 * H:],
+                    m.hmem_v0_gate_up[l - 1].weight,
+                    getattr(m.hmem_v0_gate_up[l - 1], 'bias', None),
+                )
+
+            if self.has_triton:
+                self._decode_gdelta_step(
+                    dec.hmem_M[l], dec.hmem_kprev[l], yc, fg_raw, bg_raw,
+                    m.hmem_decay_logit[l], m.hmem_beta_gate[l].bias, self.beta_max,
+                    v0_buf=self._v0_buf if self.has_v0 else None,
+                    gv0_logits=gv0_logits,
+                    is_l0=(l == 0),
+                    r_out=self._r_buf,
+                )
+                r_vec = self._r_buf
+            else:
+                kr_f = yc[:D].float().view(H, P)
+                v = yc[D:].float().view(H, P)
+                if self.has_v0:
+                    if l == 0:
+                        self._v0_buf.copy_(v)
+                    else:
+                        gv0 = torch.sigmoid(gv0_logits.float())
+                        v = v + gv0.unsqueeze(-1) * (self._v0_buf - v)
+                k = F.normalize(kr_f, dim=-1)
+                a = torch.sigmoid(fg_raw.float() + m.hmem_decay_logit[l].float())
+                bt = self.beta_max * torch.sigmoid(bg_raw.float() + m.hmem_beta_gate[l].bias.float())
+                S = dec.hmem_M[l]
+                kp = dec.hmem_kprev[l]
+                S_dec = a.view(H, 1, 1) * S
+                v_hat = torch.bmm(S_dec, kp.unsqueeze(-1)).squeeze(-1)
+                S_new = S_dec + torch.bmm((bt.unsqueeze(-1) * (v - v_hat)).unsqueeze(-1), kp.unsqueeze(-2))
+                S.copy_(S_new)
+                kp.copy_(k)
+                r_vec = torch.bmm(S_new, k.unsqueeze(-1)).squeeze(-1).reshape(D)
+
+            rn = F.layer_norm(
+                r_vec, (D,),
+                m.hmem_norm[l].weight.float(),
+                m.hmem_norm[l].bias.float(),
+                m.hmem_norm[l].eps,
+            ).to(prefix.dtype)
+            mo = (m.hmem_gain[l] * F.linear(
+                rn, m.hmem_o[l].weight, getattr(m.hmem_o[l], 'bias', None)
+            )).to(prefix.dtype)
+
+            if self.sheaf_seq:
+                x = x + F.rms_norm(mo, (d,), m.peri_mix_norm[l].weight, m.peri_mix_norm[l].eps)
+            else:
+                mix = F.rms_norm(
+                    F.linear(prefix, self.mix_cob_W[l]),
+                    (d,), m.peri_tree_norm[l].weight, m.peri_tree_norm[l].eps,
+                ) + mo
+                x = x + F.rms_norm(mix, (d,), m.peri_mix_norm[l].weight, m.peri_mix_norm[l].eps)
+
+            xf = F.layer_norm(x, (d,), m.ffn_norm[l].weight, m.ffn_norm[l].bias, m.ffn_norm[l].eps)
+            fu, fv = F.linear(xf, m.ffn_in[l].weight, getattr(m.ffn_in[l], 'bias', None)).chunk(2, dim=-1)
+            fo = F.linear(F.silu(fu) * fv, m.ffn_out[l].weight, getattr(m.ffn_out[l], 'bias', None))
+            x = x + F.rms_norm(fo, (d,), m.peri_ffn_norm[l].weight, m.peri_ffn_norm[l].eps)
+            if shist is not None:
+                shist.append(x)
+
+        sn = m.stream_norm[-1]
+        head_in = F.layer_norm(x, (d,), sn.weight, sn.bias, sn.eps)
+        lg = F.linear(head_in, m.head.weight, getattr(m.head, 'bias', None))
+        if m.logit_scale is not None:
+            lg = lg * m.logit_scale
+        return lg
+
+    def _snapshot_state(self):
+        dec = self.dec
+        snap = {
+            'pend': self._pend_buf.clone(),
+            'fold': self._fold_buf.clone() if self._fold_buf is not None else None,
+            'v0': self._v0_buf.clone(),
+            'bu': dec.bstem_uhist.clone() if self.has_stem else None,
+            'bv': dec.bstem_vhist.clone() if self.has_stem else None,
+            'sconv': [t.clone() for t in dec.sconv_hist] if self.has_sconv else None,
+            'yhist': [t.clone() for t in dec.hmem_yhist] if self.has_hconv else None,
+            'M': [t.clone() for t in dec.hmem_M],
+            'kp': [t.clone() for t in dec.hmem_kprev],
+            'pp': [t.clone() for t in dec.sheaf_prev_prefix] if self.sheaf_seq else None,
+        }
+        return snap
+
+    def _restore_state(self, snap):
+        dec = self.dec
+        self._pend_buf.copy_(snap['pend'])
+        if self._fold_buf is not None and snap['fold'] is not None:
+            self._fold_buf.copy_(snap['fold'])
+        self._v0_buf.copy_(snap['v0'])
+        if self.has_stem:
+            dec.bstem_uhist.copy_(snap['bu'])
+            dec.bstem_vhist.copy_(snap['bv'])
+        if self.has_sconv:
+            for dst, src in zip(dec.sconv_hist, snap['sconv']):
+                dst.copy_(src)
+        if self.has_hconv:
+            for dst, src in zip(dec.hmem_yhist, snap['yhist']):
+                dst.copy_(src)
+        for dst, src in zip(dec.hmem_M, snap['M']):
+            dst.copy_(src)
+        for dst, src in zip(dec.hmem_kprev, snap['kp']):
+            dst.copy_(src)
+        if self.sheaf_seq:
+            for dst, src in zip(dec.sheaf_prev_prefix, snap['pp']):
+                dst.copy_(src)
+
+    def _ensure_graph(self, key):
+        g = self._graphs.get(key)
+        if g is not None:
+            return g
+        c, has_high = key
+        snap = self._snapshot_state()
+        cs = self._capture_stream
+        torch.cuda.synchronize(self.dev)
+        cs.wait_stream(torch.cuda.current_stream(self.dev))
+        with torch.cuda.stream(cs):
+            for _ in range(3):
+                self._run_step_static(c, has_high)
+        torch.cuda.synchronize(self.dev)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=cs):
+            self._run_step_static(c, has_high)
+        torch.cuda.synchronize(self.dev)
+        self._restore_state(snap)
+        self._graphs[key] = g
+        return g
+
+    @torch.no_grad()
+    def append(self, token_id):
+        self._sync_from_decoder()
+        n = self.dec.t + 1
+        c = ((n & -n).bit_length() - 1) if self.tree_on else 0
+        high = (n & (n - 1)) if self.tree_on else 0
+        has_high = bool(high)
+        p_hi = ((high & -high).bit_length() - 1) if has_high else 0
+
+        if self.cache_fold or self.use_cuda_graph:
+            self._step_meta_cpu[0] = int(token_id)
+            self._step_meta_cpu[1] = int(p_hi)
+            self._step_meta_gpu.copy_(self._step_meta_cpu, non_blocking=self.is_cuda)
+            if self.use_cuda_graph:
+                key = (c, has_high) if self.tree_on else (0, False)
+                g = self._ensure_graph(key)
+                g.replay()
+            else:
+                self._run_step_static(c, has_high)
+            out = self._logits_buf.clone()
+        else:
+            out = self._run_step_eager_nofold(int(token_id), n, c)
+
+        self._sync_views_to_decoder(n)
+        return out
+
+
 class OperaDecoder:
     """Incremental decoder for OperaSpinorFenwickTree (fold_mode='left').
 
@@ -60,9 +842,19 @@ class OperaDecoder:
 
     `append` returns the final-layer logits [vocab_size] at the position
     just appended (i.e. the distribution over the token that follows).
+
+    Optional keyword args:
+        fast        enable pre-packed single-row engine on supported v11/v10tok/
+                    gdnotree models (default True; exact fallback otherwise).
+        cache_fold  cache reusable left-nested Fenwick prefix folds so each step
+                    runs <= 1 fold compose per layer instead of popcount(t)
+                    (adds popcount(t)-1 vectors/layer, counted in state_numel).
+        cuda_graph  capture & replay per-carry-depth CUDA Graphs keyed on
+                    (ctz(t+1), has_high) on CUDA devices (auto-enables fast and
+                    cache_fold; safely ignored on CPU/MPS).
     """
 
-    def __init__(self, model, device=None):
+    def __init__(self, model, device=None, *, fast=True, cache_fold=False, cuda_graph=False):
         if model.fold_mode != 'left':
             raise NotImplementedError(
                 f"OperaDecoder supports fold_mode='left' only "
@@ -113,7 +905,20 @@ class OperaDecoder:
                                   for l in range(model.num_layers)]
             else:
                 self.fold_rots = self.rots
+        self._fast = None
+        self.fold_cache = None
+        self.use_cuda_graph = bool(cuda_graph) and (self.device.type == 'cuda')
+        self.cache_fold = bool(cache_fold) or (
+            self.use_cuda_graph and getattr(model, 'tree_mode', 'on') != 'off')
+        self._want_fast = bool(fast) or self.use_cuda_graph or self.cache_fold
         self.reset()
+        if self._want_fast and _can_use_fast_engine(model):
+            self._fast = _FastStepEngine(
+                self, cache_fold=self.cache_fold, cuda_graph=self.use_cuda_graph)
+            self.fold_cache = [[] for _ in range(model.num_layers)] if self.cache_fold else None
+        else:
+            self.cache_fold = False
+            self.use_cuda_graph = False
 
     def reset(self):
         """Drop all cached state (new conversation / context truncation)."""
@@ -201,6 +1006,11 @@ class OperaDecoder:
             if getattr(self.model, 'block_mode', 'coupled') == 'sheaf_seq' else None)
         self.bstem_uhist = None
         self.bstem_vhist = None
+        self.fold_cache = (
+            [[] for _ in range(L)]
+            if getattr(self, 'cache_fold', False) else None)
+        if getattr(self, '_fast', None) is not None:
+            self._fast.reset()
 
     def _embed_position(self, token_id, t, geom=None, geom_block=0):
         """Embedding + positional contribution for position t (eval: no
@@ -802,6 +1612,8 @@ class OperaDecoder:
         m = self.model
         cm = getattr(m, 'chunk_mode', 'none')
         if cm == 'none':
+            if geom is None and self._fast is not None:
+                return self._fast.append(int(token_id))
             x = self._embed_position(int(token_id), self.t, geom, geom_block)
             head_in = self._step_backbone_vec(x)
             self.t += 1
@@ -860,9 +1672,10 @@ class OperaDecoder:
         (frontier nodes, disentangler neighbours, memories). Grows as
         log2(t), not t."""
         n = 0
-        for per_layer in (self.pend, self.last_raw):
-            for levels in per_layer:
-                n += sum(x.numel() for x in levels if x is not None)
+        for per_layer in (self.pend, self.last_raw, getattr(self, 'fold_cache', None)):
+            if per_layer is not None:
+                for levels in per_layer:
+                    n += sum(x.numel() for x in levels if x is not None)
         for per_layer in (self.hmem_M, self.hmem_kprev, self.hmem_M_chunk,
                           self.mem,
                           getattr(self, 'hmem_yhist', None),

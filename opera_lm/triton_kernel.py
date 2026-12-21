@@ -2405,6 +2405,140 @@ def fused_node_norm_act_pair_triton_v3(pair_2d, R_L, R_R, R_O, g_logits, nw, nb_
 
 # ---------------------------------------------------------------------------
 
+if triton is not None:
+    @triton.jit
+    def _decode_gdelta_step_kernel(
+        S_ptr, kprev_ptr, yc_ptr, fg_ptr, bg_ptr,
+        decay_logit_ptr, beta_bias_ptr,
+        v0_ptr, gv0_ptr, r_out_ptr,
+        H, beta_max,
+        P: tl.constexpr, HAS_V0: tl.constexpr, IS_L0: tl.constexpr,
+    ):
+        """Single-step in-place Gated DeltaNet update (1 warp per head, CUDA-Graph safe)."""
+        h = tl.program_id(0)
+        offs_p = tl.arange(0, P)
+        hp = h * P + offs_p
+        D = H * P
+
+        kr = tl.load(yc_ptr + hp).to(tl.float32)
+        v = tl.load(yc_ptr + D + hp).to(tl.float32)
+
+        if HAS_V0:
+            if IS_L0:
+                tl.store(v0_ptr + hp, v)
+            else:
+                v0 = tl.load(v0_ptr + hp).to(tl.float32)
+                gv0 = tl.sigmoid(tl.load(gv0_ptr + h).to(tl.float32))
+                v = v + gv0 * (v0 - v)
+
+        # L2-normalize key (matches F.normalize(kr, dim=-1))
+        k_norm = tl.sqrt(tl.maximum(tl.sum(kr * kr, axis=0), 1e-24))
+        k = kr / k_norm
+
+        fg = tl.load(fg_ptr + h).to(tl.float32) + tl.load(decay_logit_ptr + h).to(tl.float32)
+        bg = tl.load(bg_ptr + h).to(tl.float32) + tl.load(beta_bias_ptr + h).to(tl.float32)
+        a = tl.sigmoid(fg)
+        bt = beta_max * tl.sigmoid(bg)
+
+        kp = tl.load(kprev_ptr + hp).to(tl.float32)
+        s_offs = (h * P + offs_p[:, None]) * P + offs_p[None, :]
+        S_dec = tl.load(S_ptr + s_offs).to(tl.float32) * a
+        v_hat = tl.sum(S_dec * kp[None, :], axis=1)
+        delta = bt * (v - v_hat)
+        S_new = S_dec + delta[:, None] * kp[None, :]
+        tl.store(S_ptr + s_offs, S_new)
+        tl.store(kprev_ptr + hp, k)
+
+        r_h = tl.sum(S_new * k[None, :], axis=1)
+        tl.store(r_out_ptr + hp, r_h)
+
+
+@torch.no_grad()
+def decode_node_v3_triton(
+    h_l, h_r, Rl_flat, Rr_flat, Ro_flat, g_logits, nw_f, nb_f, eps, out_buf=None
+):
+    """Inference-only single-pair (N=1) fused compose + LayerNorm + act kernel.
+
+    All parameter buffers (Rl_flat, Rr_flat, Ro_flat as [nb, 9] fp32; nw_f, nb_f
+    as [d] fp32) are pre-packed once by OperaDecoder._FastStepEngine so replay
+    performs zero allocations and is CUDA-Graph safe.
+    """
+    nb = Rl_flat.shape[0]
+    d = 4 * nb
+    if out_buf is None:
+        out_buf = torch.empty((1, d), device=h_l.device, dtype=h_l.dtype)
+    if triton_available() and h_l.is_cuda:
+        hl_v = h_l.view(1, nb, 4)
+        hr_v = h_r.view(1, nb, 4)
+        gl_v = g_logits.view(1, 2, nb)
+        BLOCK_NB = triton.next_power_of_2(nb)
+        _node_norm_act_v3_fwd_kernel[(1,)](
+            hl_v, hr_v, Rl_flat, Rr_flat, Ro_flat, gl_v, nw_f, nb_f, out_buf,
+            d, d, d,
+            1, nb, float(eps),
+            BLOCK_NB=BLOCK_NB, NORM_MODE=0, ACT_ON=1,
+            ROWS_PER_CTA=1, num_warps=4,
+        )
+        return out_buf
+    ref = _node_norm_act_reference(
+        h_l.view(1, nb, 4), h_r.view(1, nb, 4),
+        Rl_flat.view(nb, 3, 3), Rr_flat.view(nb, 3, 3), Ro_flat.view(nb, 3, 3),
+        g_logits.view(1, 2, nb), nw_f, nb_f, 0, True, float(eps),
+    )
+    out_buf.copy_(ref)
+    return out_buf
+
+
+@torch.no_grad()
+def decode_gdelta_step_triton(
+    S, kprev, yc, fg_raw, bg_raw, decay_logit, beta_bias, beta_max,
+    v0_buf=None, gv0_logits=None, is_l0=False, r_out=None,
+):
+    """Inference-only single-step in-place Gated DeltaNet update (CUDA-Graph safe).
+
+    Updates S [H, P, P] and kprev [H, P] in place, optionally writes or blends
+    Layer-0 V0-lerp state v0_buf [H, P], and writes r_out [H * P].
+    """
+    H, P, _ = S.shape
+    D = H * P
+    if r_out is None:
+        r_out = torch.empty((D,), device=S.device, dtype=torch.float32)
+    has_v0 = v0_buf is not None
+    if triton_available() and S.is_cuda and P in (4, 8, 16, 32):
+        _v0 = v0_buf if has_v0 else kprev
+        _gv0 = gv0_logits if (has_v0 and not is_l0) else decay_logit
+        _decode_gdelta_step_kernel[(H,)](
+            S, kprev, yc, fg_raw, bg_raw,
+            decay_logit, beta_bias,
+            _v0, _gv0, r_out,
+            H, float(beta_max),
+            P=P, HAS_V0=has_v0, IS_L0=bool(is_l0),
+            num_warps=1,
+        )
+        return r_out
+    kr = yc[:D].float().view(H, P)
+    v = yc[D:].float().view(H, P)
+    if has_v0:
+        if is_l0:
+            v0_buf.copy_(v)
+        else:
+            gv0 = torch.sigmoid(gv0_logits.float())
+            v = v + gv0.unsqueeze(-1) * (v0_buf.float() - v)
+    k = F.normalize(kr, dim=-1)
+    a = torch.sigmoid(fg_raw.float() + decay_logit.float())
+    bt = float(beta_max) * torch.sigmoid(bg_raw.float() + beta_bias.float())
+    S_dec = a.view(H, 1, 1) * S.float()
+    v_hat = torch.bmm(S_dec, kprev.float().unsqueeze(-1)).squeeze(-1)
+    S_new = S_dec + torch.bmm(
+        (bt.unsqueeze(-1) * (v - v_hat)).unsqueeze(-1),
+        kprev.float().unsqueeze(-2),
+    )
+    S.copy_(S_new)
+    kprev.copy_(k)
+    r_out.copy_(torch.bmm(S_new, k.unsqueeze(-1)).squeeze(-1).reshape(D))
+    return r_out
+
+
 def _test():
     # Exactness check: full fp32 on the GPU side too. importing opera_lm's
     # model enables TF32 matmuls on CUDA (model.py); on Ampere+ that makes
@@ -2791,6 +2925,71 @@ def _test():
                          for a, b in zip((p2d, Rl_g, Rr_g, Ro_g, gl_g, nw_g, nb_g), t_ref))
                 assert ef < 1e-4 and eb < 1e-3, f"v3 node N={N_t} norm={nm_id}: ef={ef} eb={eb}"
         print("  (6c) Flash-OPERA v3.1 Triton CUDA gdelta (fp32/bf16) & chunked-row node (N=64/600) OK")
+
+        # (7) Single-step inference decode helpers (decode_node_v3_triton & decode_gdelta_step_triton)
+        torch.manual_seed(77)
+        nb_d = 64
+        d_d = 4 * nb_d
+        hl_d = torch.randn(d_d, device='cuda')
+        hr_d = torch.randn(d_d, device='cuda')
+        RL_d = (torch.eye(3, device='cuda').unsqueeze(0) + 0.1 * torch.randn(nb_d, 3, 3, device='cuda')).contiguous()
+        RR_d = (torch.eye(3, device='cuda').unsqueeze(0) + 0.1 * torch.randn(nb_d, 3, 3, device='cuda')).contiguous()
+        RO_d = (torch.eye(3, device='cuda').unsqueeze(0) + 0.1 * torch.randn(nb_d, 3, 3, device='cuda')).contiguous()
+        gl_d = torch.randn(2 * nb_d, device='cuda')
+        nw_d = torch.randn(d_d, device='cuda')
+        nb_b_d = torch.randn(d_d, device='cuda')
+        out_tri = decode_node_v3_triton(
+            hl_d, hr_d, RL_d.reshape(nb_d, 9), RR_d.reshape(nb_d, 9), RO_d.reshape(nb_d, 9),
+            gl_d, nw_d, nb_b_d, 1e-5,
+        )
+        out_ref = _node_norm_act_reference(
+            hl_d.view(1, nb_d, 4), hr_d.view(1, nb_d, 4), RL_d, RR_d, RO_d,
+            gl_d.view(1, 2, nb_d), nw_d, nb_b_d, 0, True, 1e-5,
+        )
+        e7a = (out_tri - out_ref).abs().max().item()
+        assert e7a < 2e-6, f"decode_node_v3_triton err {e7a}"
+
+        H_d, P_d = 16, 32
+        e7b = 0.0
+        for is_l0 in (True, False):
+            S0 = torch.randn(H_d, P_d, P_d, device='cuda') * 0.2
+            kp0 = F.normalize(torch.randn(H_d, P_d, device='cuda'), dim=-1)
+            yc_d = torch.randn(2 * H_d * P_d, device='cuda')
+            fg_d = torch.randn(H_d, device='cuda')
+            bg_d = torch.randn(H_d, device='cuda')
+            dl_d = torch.randn(H_d, device='cuda')
+            bb_d = torch.randn(H_d, device='cuda')
+            v0_t = torch.randn(H_d, P_d, device='cuda')
+            v0_r = v0_t.clone()
+            gv0_d = torch.randn(H_d, device='cuda')
+            S_t, kp_t = S0.clone(), kp0.clone()
+            r_t = decode_gdelta_step_triton(
+                S_t, kp_t, yc_d, fg_d, bg_d, dl_d, bb_d, 1.0,
+                v0_buf=v0_t, gv0_logits=gv0_d, is_l0=is_l0,
+            )
+            S_r, kp_r = S0.clone(), kp0.clone()
+            kr_r = yc_d[:H_d * P_d].view(H_d, P_d)
+            v_r = yc_d[H_d * P_d:].view(H_d, P_d)
+            if is_l0:
+                v0_r.copy_(v_r)
+            else:
+                v_r = v_r + torch.sigmoid(gv0_d).unsqueeze(-1) * (v0_r - v_r)
+            k_r = F.normalize(kr_r, dim=-1)
+            a_r = torch.sigmoid(fg_d + dl_d)
+            bt_r = torch.sigmoid(bg_d + bb_d)
+            S_dec_r = a_r.view(H_d, 1, 1) * S_r
+            vh_r = torch.bmm(S_dec_r, kp_r.unsqueeze(-1)).squeeze(-1)
+            S_new_r = S_dec_r + torch.bmm((bt_r.unsqueeze(-1) * (v_r - vh_r)).unsqueeze(-1), kp_r.unsqueeze(-2))
+            r_r = torch.bmm(S_new_r, k_r.unsqueeze(-1)).squeeze(-1).reshape(H_d * P_d)
+            e7b = max(
+                e7b,
+                (r_t - r_r).abs().max().item(),
+                (S_t - S_new_r).abs().max().item(),
+                (kp_t - k_r).abs().max().item(),
+                (v0_t - v0_r).abs().max().item(),
+            )
+        assert e7b < 2e-6, f"decode_gdelta_step_triton err {e7b}"
+        print(f"  (7) Single-step decode Triton kernels OK (node err {e7a:.2e}, gdelta err {e7b:.2e})")
     print("  ALL PASS")
 
 
