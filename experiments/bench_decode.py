@@ -373,6 +373,8 @@ def main():
                    help='enable O(1)-carry Fenwick prefix fold caching in OperaDecoder')
     p.add_argument('--cuda-graph', action='store_true',
                    help='enable per-carry-depth CUDA Graph replay in OperaDecoder (CUDA only)')
+    p.add_argument('--no-fast', '--legacy', dest='no_fast', action='store_true',
+                   help='disable pre-packed _FastStepEngine in OperaDecoder (reproduces legacy eager timings)')
     p.add_argument('--cpu-label', default='', help='override recorded CPU model label')
     p.add_argument('--replot-json', default='',
                    help='skip benchmarking and regenerate <out>.png from an existing JSON file')
@@ -412,7 +414,8 @@ def main():
     torch.set_float32_matmul_precision('highest')
     toks = torch.randint(3, 259, (1, 300))
     def _make_opera_dec():
-        return OperaDecoder(opera, cache_fold=a.cache_fold, cuda_graph=a.cuda_graph)
+        return OperaDecoder(opera, fast=not a.no_fast,
+                            cache_fold=a.cache_fold, cuda_graph=a.cuda_graph)
 
     with torch.no_grad():
         lo = opera(toks.to(a.device), torch.tensor([300], device=a.device)).logits[-1][0]
@@ -452,6 +455,9 @@ def main():
                 cpu_model=cpu_model,
                 dtype='float32 (bf16 column = 2-byte/element equivalent storage)',
                 tf_pe=a.tf_pe, fast_seek=a.fast_seek,
+                fast=not a.no_fast,
+                cache_fold=bool(a.cache_fold),
+                cuda_graph=bool(a.cuda_graph),
                 params=dict(opera=n_op, transformer=n_tf), window=a.window,
                 threads=torch.get_num_threads(),
                 note='random weights; state = peak elements carried between steps over window; '
