@@ -1,23 +1,23 @@
 # OPERA-LM: Position as Structure
 
-**Scaling Attention-Free, Tokenizer-Free, Position-Encoding-Free Language Models via Dyadic Fenwick Trees and Associative Fast-Weight Memory**
+**Scaling Attention-Free, Position-Encoding-Free Language Models via Dyadic Fenwick Trees and Associative Fast-Weight Memory**
 
-**OPERA** replaces quadratic self-attention, subword tokenizers, and explicit positional encodings with two complementary position-free sequence mechanisms wired in series per layer (`sheaf_seq`):
+**OPERA** (originally *Operadic Planar Equivariant Recursive Algebra*; retained as the system name after pre-registered ablations retired its initial $\mathrm{SO}(3)$-equivariant and Clifford-product constraints) replaces quadratic self-attention, subword tokenizers, and explicit positional encodings with two complementary position-free sequence mechanisms wired in series per layer (`sheaf_seq`):
 
-1. **Structural Coordinate Skeleton (`Fenwick Spinor Tree` + `Causal Sheaf Coboundary`):** Per-block unconstrained $3\times 3$ linear maps (`rot_free`, `node_product='none'`), content-dependent child fusion gates, `blockrms`, and overflow-safe $\phi(x)=\tanh(x)+0.1x$ compose prefixes bottom-up via Fenwick binary-indexed decomposition at $\mathcal{O}(T \log T)$ total training work and $\mathcal{O}(L \log T)$ per-byte incremental decode cost (`OperaDecoder`), paired with a causal 1D sheaf coboundary $\delta_{\text{cob},t}=W_{\text{cob}}(x_t - p_{t-1})$ to compensate for dyadic boundary shifts. Distinct prefix lengths execute structurally distinct circuits, encoding position strictly as graph topology (**position is structure**).
-2. **Operator-Valued Associative Memory (`Rank-32` Householder `Gated DeltaNet` + `Byte Stem`):** A rank-32 selective-erase `Gated DeltaNet` fast-weight memory (`S_t` in SRAM/registers via warp-resident CUDA Triton and Apple Metal kernels, `K=4` causal depthwise conv, Layer-0 `V0-lerp`) preceded by a multi-scale causal gated `3/5`-gram byte stem (`byte_stem_dim`) and stabilized with `Peri-LN`, convex `DenseStream`, `MTP-4`, tail `SWA`, and `Muon`.
+1. **4D Block-Gated Fenwick Tree + Sheaf-Inspired Causal Transport Difference:** Per-block unconstrained $3\times 3$ linear maps (`rot_free`, `node_product='none'`), asymmetric child-fusion gates, full-vector `LayerNorm(d)`, and overflow-safe $\phi(z)=\tanh(z)+0.1z$ compose prefixes via Fenwick binary-indexed decomposition. Our active top-down downsweep (`fold_impl='downsweep'`) shares intermediate prefix folds in $\mathcal{O}(T)$ total composes per layer ($2T - \log_2 T - 2$ for $T=2^K$; `2,036` at $T=1024$) and $\mathcal{O}(\log T)$ parallel depth, while autoregressive decoding (`OperaDecoder`) runs in $\mathcal{O}(L\log T)$ worst-case composes/byte ($\mathcal{O}(L)$ amortized with cached prefix folds). A sheaf-inspired causal transport difference $\delta_{\text{cob},t}=W_{\text{cob}}(x_t - p_{t-1})$ augments $W_{\text{mix}}p_t$ before conditioning the next sublayer.
+2. **Rank-32 Selective-Erase Gated DeltaNet + Multi-Scale Byte Stem:** Matrix-valued fast-weight associative memory ($S_t \in \mathbb{R}^{H\times 32\times 32}$ in SRAM/registers via CUDA Triton and Apple Metal kernels, 4-tap causal depthwise conv, Layer-0 `V0-lerp`) preceded by a multi-scale causal gated 3/5-gram byte stem (`byte_stem_dim`) and conditioned with Peri-LN ($1/\sqrt{3L}$ peripheral norms and stem/tree/difference projections; $1/\sqrt{2L}$ FFN output), convex DenseStream, MTP-4, tail SWA, and Muon.
 
-**Headline Results (FineWeb-Edu, Same 4 GB Stream, Chinchilla $r = 20$):**
-- **`3.53x` training compute win over matched byte Transformers (`58.9 σ` across 3 seeds):** At `56.4M` parameters, `OPERA-Byte` hits **`1.2018` BPB** with **`0` non-finite gradient skips**, beating the earlier `384.8M` parallel unit-quaternion prototype (`OPERA-Quat`, `1.2279` BPB) by `-0.0261` BPB at **`46.6x` less compute**, and leading a matched `RoPE + QK-Norm + FlashAttention-2 + Muon` Byte Transformer (`1.2619` BPB at `59.7M`) by `-0.0601` BPB (`~1.85x` wall-clock speedup; `1.3459 ± 0.0005` vs. `1.4298 ± 0.0013` BPB across 3 seeds at `~15M`).
-- **Flat `16,384`-byte (`16x` context) zero-shot extrapolation:** Trained strictly at $T = 1{,}024$ bytes with `pe_mode='none'`, `56.4M` `OPERA-Byte` holds **`1.1318 -> 1.1496` BPB (`1.016x`)** across `1..16,384` bytes, while `59.7M` `RoPE + QK-Norm` degrades to `3.1103` BPB (`2.604x`, **`-1.9607` BPB** gap).
-- **BPE parity & `#1` zero-shot HellaSwag (`38.0%` `acc_bpb`):** On identical `16,384`-vocab BPE tokens, `OPERA-BPE` (`1.1839` BPB) beats the iso-compute `RoPE` BPE Transformer (`1.1926` BPB, `1.13x` FLOP efficiency); zero-shot on byte-length-normalized HellaSwag, `56.4M` `OPERA-Byte` ranks `#1` across all byte and BPE baselines (`38.0%`).
-- **`7,300x` smaller KV-free decode state & pure-SSM attribution:** `OperaDecoder` uses `0.28 MiB` vs. `2,048 MiB` at `65,536` bytes. Against an iso-parameter pure `Gated DeltaNet` SSM (`OPERA w/o Tree`, `+8-10%` extra heads), the upstream Fenwick Tree + Sheaf Coboundary opens a widening **`-0.0063` BPB (`12.6 σ`) FineWeb / `-0.0139` BPB (`>20 σ`, `1.27x` FLOP) OOD SimpleWiki** advantage by `32M`, with `+1.5558` BPB (`7x` super-additive) structural coupling inside the trained circuit (see [Headline Results](#headline-results-five-family-fineweb-edu-scaling-16k-extrapolation--attribution) and [v11 9k Ablations](#opera-v11-sheaf-sequential-gdelta-and-byte-stem-dec-2026)).
+**Headline Results (FineWeb-Edu, `r = 20` input units/param):**
+- **Scaling advantage over matched byte Transformers (~3.0x lower $C_{\text{proxy}}$) & 3-seed Welch CI:** At 56.4M parameters (20 input units/param on FineWeb-Edu), OPERA-Byte obtains 1.2018 BPB (0 non-finite gradient skips), outperforming a matched 59.7M RoPE + QK-Norm + Muon byte Transformer (1.2619 BPB, −0.0601 BPB; 3.03x lower dense compute proxy $C_{\text{proxy}} = 6ND_{\text{units}}$ by direct log-linear interpolation) and the earlier 384.8M OPERA-Quat prototype (1.2279 BPB at 46.5x lower $C_{\text{proxy}}$). Across 3 seeds around 15M, OPERA-Byte (1.3459 ± 0.0005 BPB) leads Transformer-Byte (1.4298 ± 0.0013 BPB) by −0.0838 BPB (Welch 95% CI [−0.0867, −0.0809]).
+- **16,384-byte (16x context) zero-shot extrapolation & no-tree control:** Trained on 1,024-byte windows, 56.4M OPERA-Byte stays within 1.6% of in-length loss out to 16,384 bytes (1.1318 -> 1.1496 BPB, 1.016x), whereas standard RoPE + QK-Norm degrades to 3.1103 BPB (−1.9607 BPB gap). An iso-parameter retrained no-tree control (OPERA w/o Tree, +18.0%–18.9% extra Gated DeltaNet heads with the shared stem and recipe) retains 88.6% of the 1K advantage at 32M and also extrapolates nearly flatly to 16K (1.2154 -> 1.2233 BPB, 1.006x), showing that length stability already arises in the no-tree recurrent architecture; nevertheless, adding the Fenwick tree lowers loss across all 10 evaluated 1K–16K bands (−0.0045 to −0.0103 BPB; paired per-document bootstrap, 10,000 resamples over `n = 128` docs, all 95% CIs < 0) while traversing four unseen tree levels with negligible 0..15 byte-shift jitter (SD = 0.00060–0.00149 BPB).
+- **BPE architecture control & zero-shot downstream benchmarks:** On identical 16,384-vocab BPE tokens (20 tokens/param = 81.9 raw UTF-8 bytes/param), OPERA-BPE (1.1839 BPB) slightly edges the interpolated Transformer-BPE baseline (1.1925 BPB); on zero-shot byte-normalized HellaSwag (`n = 1,000`), 56.4M OPERA-Byte reaches 38.0% (37.3% for 59.7M Transformer-Byte).
+- **Flash-Decoder (0.80–0.81 ms/byte on A100-40GB) & compact decode state:** At 65,536 bytes, minimal `OperaDecoder` state for 56.4M 1024×3 is 531,776 elements (2.03 MiB fp32 / 1.01 MiB bf16-equivalent, 757x smaller same-dtype than a width-matched 1,536.0 MiB fp32 KV cache and 946x smaller than iso-parameter 1280×3). With fused single-step Triton kernels, cached Fenwick prefix folds (2.204 MiB fp32, 697x smaller than KV), and per-carry-depth CUDA Graph replay, single-stream A100-40GB decoding holds 0.80–0.81 ms/byte across 256 to 65,536 bytes (3.04x–34.84x faster than `KVDecoder`), and 2.40–2.58 ms/byte (3.43x–40.87x faster in 8.054 vs. 5,632.0 MiB fp32, 699x smaller) on an architectural 202.9M 1024×11 target.
 
 ![Five-family compute and parameter scaling on FineWeb-Edu held-out BPB](docs/figures/v11_scaling_5family.png)
 
 ![Per-position held-out loss from 1 to 16,384 bytes (16x trained context) on FineWeb-Edu](docs/figures/v11_extrapolation_16k.png)
 
-![One OPERA layer: Spinor Fenwick tree, causal Fenwick readout, causal sheaf coboundary, and Rank-32 Gated DeltaNet memory](docs/figures/arch_overview.png)
+![One canonical OPERA layer (serial sheaf_seq): byte stem, convex DenseStream, 4-tap causal conv, 4D block-gated Fenwick tree with sheaf-inspired transport difference, rank-32 selective-erase Gated DeltaNet with V0-lerp, and SwiGLU FFN](docs/figures/arch_overview.png)
 
 ```python
 import torch
@@ -32,10 +32,13 @@ lengths = torch.tensor([1024, 700])
 logits = model(ids, lengths).logits[-1]  # final-layer logits [2, 1024, 259]
 ```
 
-Add `use_metal=True` on Apple Silicon or `use_triton=True` on CUDA (with
-`OPERA_TRITON_CUSTOM_OP=1` when using `torch.compile`) for the fused
-compose, activation, and `GDelta` (`P in {4, 8, 16, 32}`) kernels. The math
-is identical (selftested).
+Add `use_metal=True` on Apple Silicon or `use_triton=True` on CUDA (plus
+`use_triton_v3=True` for Flash-OPERA v3.1 parallel chunk-32 WY training kernels,
+and `OPERA_TRITON_CUSTOM_OP=1` when using `torch.compile`) for the fused
+compose, activation, and `GDelta` (`P in {4, 8, 16, 32}`) kernels. For
+sub-millisecond GPU decoding, instantiate
+`OperaDecoder(model, fast=True, cache_fold=True, cuda_graph=True)`
+(Flash-Decoder). The math is identical (selftested).
 
 The earlier `172M` `OPERA-Quat` (`v8`) chat checkpoint is on the Hub (raw bytes in, raw bytes out, no tokenizer at inference):
 
@@ -63,63 +66,69 @@ python -m opera_lm.selftest     # ends with: ALL PASS
 python examples/train_toy.py    # trains on random tokens, no download
 ```
 
-## Headline Results: Five-Family FineWeb-Edu Scaling, 16k Extrapolation & Attribution
+## Headline Results: Five-Architecture FineWeb-Edu Scaling, 16k Extrapolation & Attribution
 
-All `19` Chinchilla scaling runs (`r = 20` bytes/parameter, $T = 1{,}024$, `batch = 32`, `bf16`, `0` non-finite gradient skips) share deterministic streaming splits from `HuggingFaceFW/fineweb-edu` (`sample-10BT`, `seed=42`, `926.7` mean non-padded bytes/seq), alongside `4k` out-of-distribution `Simple English Wikipedia` evaluation and `16,384`-byte zero-shot extrapolation.
+All `19` scaling runs (`r = 20` input units/parameter, $T = 1{,}024$, `batch = 32`, `bf16`, `0` non-finite gradient skips) share deterministic streaming splits from `HuggingFaceFW/fineweb-edu` (`sample-10BT`, `seed=42`). Byte models train on ~20 UTF-8 bytes/param (`926.7` mean bytes/seq), whereas BPE models train on ~20 BPE tokens/param (~81.9 raw UTF-8 bytes/param, 4.094 bytes/token, `699.0` mean tokens/seq). Alongside FineWeb-Edu held-out BPB, we report 4k out-of-distribution Simple English Wikipedia BPB and 16,384-byte zero-shot extrapolation.
 
-### 1. Five-Family Compute & Parameter Scaling (`5.5M -> 71.4M`)
+### 1. Five-Architecture Scaling & Representation Comparison (5.5M -> 71.4M)
 
-| Family | Rung (`d×L`) | Params $N$ | Train Bytes $D$ | Compute $C$ (FLOPs) | FineWeb BPB | SimpleWiki BPB |
+| Architecture | Rung (`d×L`) | Params $N$ | Train Units $D_{\text{units}}$ | Raw Text (GB) | $C_{\text{proxy}} = 6ND_{\text{units}}$ | FineWeb BPB | SimpleWiki BPB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| OPERA-Byte *(bytes, pe=none)* | 320×3 | 5.68M | 0.11B B | 0.11 | 3.87×10¹⁵ | **1.5214** | 1.7896 |
+| OPERA w/o Tree *(+18.9% H)* | 320×3 | 5.72M | 0.11B B | 0.11 | 3.93×10¹⁵ | 1.5212 | 1.7838 |
+| Transformer-Byte *(RoPE+QKNorm)* | 384×3 | 5.52M | 0.11B B | 0.11 | 3.66×10¹⁵ | 1.5840 | N/A |
+| OPERA-Byte *(bytes, pe=none)* | 512×3 | 14.29M | 0.29B B | 0.29 | 2.45×10¹⁶ | **1.3761** | **1.6151** |
+| OPERA w/o Tree *(+18.6% H)* | 512×3 | 14.37M | 0.29B B | 0.29 | 2.48×10¹⁶ | 1.3810 | 1.6195 |
+| OPERA-Byte *(depth, 3-seed)* | 384×6 | 15.80M | 0.32B B | 0.32 | 3.00×10¹⁶ | **1.3459 ± 0.0005** | 1.5736 |
+| OPERA w/o Tree *(narrow depth)* | 384×6 | 15.83M | 0.32B B | 0.32 | 3.01×10¹⁶ | 1.3428 | 1.5633 |
+| Transformer-Byte *(RoPE, 3-seed)* | 640×3 | 15.10M | 0.30B B | 0.30 | 2.74×10¹⁶ | 1.4298 ± 0.0013 | N/A |
+| OPERA-Byte *(bytes, pe=none)* | 768×3 | 32.01M | 0.64B B | 0.64 | 1.23×10¹⁷ | **1.2703** | **1.4871** |
+| OPERA w/o Tree *(+18.0% H)* | 768×3 | 32.07M | 0.64B B | 0.64 | 1.23×10¹⁷ | 1.2766 | 1.5010 |
+| Transformer-Byte *(RoPE+QKNorm)* | 960×3 | 33.71M | 0.67B B | 0.67 | 1.36×10¹⁷ | 1.3257 | N/A |
+| OPERA-Byte *(bytes, pe=none)* | 1024×3 | 56.42M | 1.13B B | 1.13 | 3.82×10¹⁷ | **1.2018** | **1.4188** |
+| Transformer-Byte *(RoPE+QKNorm)* | 1280×3 | 59.70M | 1.19B B | 1.19 | 4.28×10¹⁷ | 1.2619 | N/A |
+| *Prior prototype: OPERA-Quat (`v8`)* | 4608×2 | 384.8M | 7.70B B | 7.70 | 1.78×10¹⁹ | 1.2279 | N/A |
+| Transformer-BPE *(BPE 16k)* | 256×3..1024×3 | 10.78M..71.36M | 0.22..1.43B tok | 0.88..5.84 | 1.39×10¹⁶..6.11×10¹⁷ | 1.3667..1.0950 | N/A |
+| OPERA-BPE *(BPE 16k, pe=none)* | 512×3 | 31.30M | 0.63B tok | 2.56 | 1.18×10¹⁷ | **1.1839** | N/A |
+
+- **Descriptive power-law fits ($L=3$):** OPERA-Byte follows $\mathrm{BPB} = 0.5898 + 24.66\,C_{\text{proxy}}^{-0.09128}$ (rmse = 0.0008) vs. Transformer-Byte at $0.6793 + 25.00\,C_{\text{proxy}}^{-0.09261}$ (rmse = 0.0005), reaching 1.2619 BPB in ~3.03x less $C_{\text{proxy}}$ by direct log-linear interpolation (3.09x on the 4-point fit; ~1.6x faster wall-clock convergence on `v2` kernels, ~2.0x–2.2x with Flash-OPERA v3.1). Archived in [`docs/figures/v11_scaling_fits.json`](docs/figures/v11_scaling_fits.json).
+- **3-seed Welch comparison at ~15M (seeds `{42, 43, 44}`):** OPERA-Byte (384×6: 1.3456, 1.3465, 1.3457 -> mean 1.3459, SD 0.0005) beats Transformer-Byte (640×3: 1.4309, 1.4283, 1.4301 -> mean 1.4298, SD 0.0013) by −0.0838 BPB (Welch 95% CI [−0.0867, −0.0809], $p = 1.2\times 10^{-5}$). Equal-depth 512×3 (1.3761, single seed) vs. 640×3 gives −0.0537 BPB.
+- **BPE control (OPERA-BPE):** On identical 16,384-vocab BPE tokens ($T = 1{,}024$), OPERA-BPE (1.1839 BPB) edges the 5-point Transformer-BPE fit (1.1925 BPB, −0.0086; direct log-linear interpolation 1.1938, −0.0099). Gaps between byte and BPE runs at similar $C_{\text{proxy}}$ reflect confounded raw-text volume (4.09x), byte context width (4.09x), and subword segmentation.
+
+### 2. 16,384-Byte (16x Context) Zero-Shot Extrapolation & Zero-Shot Downstream Accuracy
+
+All seven checkpoints were trained on $T = 1{,}024$-byte windows and scored on 128 identical held-out FineWeb-Edu documents of 16,384 bytes ([`docs/figures/reviewer_controls_summary.json`](docs/figures/reviewer_controls_summary.json)). $\Delta$ rows report paired per-document bootstrap 95% CIs (10,000 resamples, $n = 128$ docs; OPERA-Byte minus OPERA w/o Tree):
+
+| Model ($r = 20$, trained at $T=1{,}024$) | Params | 1–1,024 (1x) | 1,025–2,048 (2x) | 2,049–4,096 (4x) | 4,097–8,192 (8x) | 8,193–16,384 (16x) |
+|---|---:|---:|---:|---:|---:|---:|
+| OPERA-Byte (512×3) | 14.3M | **1.3222** (1.000x) | **1.2870** (0.973x) | **1.2943** (0.979x) | **1.3112** (0.992x) | **1.3175** (0.996x) |
+| OPERA w/o Tree (512×3, +18.6% H) | 14.4M | 1.3266 (1.000x) | 1.2924 (0.974x) | 1.3015 (0.981x) | 1.3192 (0.994x) | 1.3245 (0.998x) |
+| *$\Delta$ (512×3, paired bootstrap)* | | −0.0045 [−.0073, −.0016] | −0.0054 [−.0084, −.0023] | −0.0072 [−.0095, −.0048] | −0.0080 [−.0098, −.0062] | −0.0070 [−.0083, −.0056] |
+| OPERA-Byte (768×3) | 32.0M | **1.2082** (1.000x) | **1.1786** (0.975x) | **1.1929** (0.987x) | **1.2108** (1.002x) | **1.2155** (1.006x) |
+| OPERA w/o Tree (768×3, +18.0% H) | 32.1M | 1.2154 (1.000x) | 1.1889 (0.978x) | 1.2002 (0.987x) | 1.2190 (1.003x) | 1.2233 (1.006x) |
+| *$\Delta$ (768×3, paired bootstrap)* | | −0.0072 [−.0105, −.0037] | −0.0103 [−.0135, −.0072] | −0.0073 [−.0094, −.0052] | −0.0083 [−.0098, −.0067] | −0.0077 [−.0090, −.0065] |
+| Transformer-Byte (960×3, RoPE) | 33.7M | 1.2657 (1.000x) | 1.2616 (0.997x) | 1.4554 (1.150x) | 2.4181 (1.911x) | 3.3920 (2.680x) |
+| OPERA-Byte (1024×3) | 56.4M | **1.1318** (1.000x) | **1.1122** (0.983x) | **1.1250** (0.994x) | **1.1437** (1.010x) | **1.1496** (1.016x) |
+| Transformer-Byte (1280×3, RoPE) | 59.7M | 1.1945 (1.000x) | 1.1900 (0.996x) | 1.2779 (1.070x) | 1.9304 (1.616x) | 3.1103 (2.604x) |
+| *$\Delta$ (1024×3 minus 1280×3)* | | −0.0627 | −0.0778 | −0.1529 | **−0.7867** | **−1.9607** |
+
+Zero-shot byte-length-normalized accuracy (`acc_bpb` / `acc_raw`, `n = 1,000` items per task via `experiments/eval_downstream_bytes.py`; binomial SE ≈ 1.5%):
+
+| Model (~31M–71M, $r = 20$) | Mode | Params | HellaSwag (`bpb`/`raw`) | ARC-Easy (`bpb`/`raw`) | ARC-Chal (`bpb`/`raw`) | WinoGrande (`bpb`/`raw`) |
 |---|---|---:|---:|---:|---:|---:|
-| `OPERA-Byte` *(bytes, pe=none)* | `320×3` | `5.68M` | `0.11 GB` | `3.87×10¹⁵` | **`1.5214`** | `1.7896` |
-| `OPERA w/o Tree` *(Gated DeltaNet-Byte)* | `320×3` | `5.72M` | `0.11 GB` | `3.93×10¹⁵` | `1.5212` | `1.7838` |
-| `Transformer-Byte` *(RoPE+QKNorm)* | `384×3` | `5.52M` | `0.11 GB` | `3.66×10¹⁵` | `1.5840` | N/A |
-| `OPERA-Byte` *(bytes, pe=none)* | `512×3` | `14.29M` | `0.29 GB` | `2.45×10¹⁶` | **`1.3761`** | **`1.6151`** |
-| `OPERA w/o Tree` *(Gated DeltaNet-Byte)* | `512×3` | `14.37M` | `0.29 GB` | `2.48×10¹⁶` | `1.3810` | `1.6195` |
-| `OPERA-Byte` *(depth check, 3-seed)* | **`384×6`** | `15.80M` | `0.32 GB` | `3.00×10¹⁶` | **`1.3459 ± 0.0005`** | `1.5736` |
-| `OPERA w/o Tree` *(narrow depth)* | `384×6` | `15.83M` | `0.32 GB` | `3.01×10¹⁶` | `1.3428` | `1.5633` |
-| `Transformer-Byte` *(RoPE+QKNorm, 3-seed)* | `640×3` | `15.10M` | `0.30 GB` | `2.74×10¹⁶` | `1.4298 ± 0.0013` | N/A |
-| `OPERA-Byte` *(bytes, pe=none)* | `768×3` | `32.01M` | `0.64 GB` | `1.23×10¹⁷` | **`1.2703`** | **`1.4871`** |
-| `OPERA w/o Tree` *(Gated DeltaNet-Byte)* | `768×3` | `32.07M` | `0.64 GB` | `1.23×10¹⁷` | `1.2766` | `1.5010` |
-| `Transformer-Byte` *(RoPE+QKNorm)* | `960×3` | `33.71M` | `0.67 GB` | `1.36×10¹⁷` | `1.3257` | N/A |
-| **`OPERA-Byte` *(bytes, pe=none)*** | **`1024×3`** | **`56.42M`** | **`1.13 GB`** | **`3.82×10¹⁷`** | **`1.2018`** | **`1.4188`** |
-| `Transformer-Byte` *(RoPE+QKNorm)* | `1280×3` | `59.70M` | `1.19 GB` | `4.28×10¹⁷` | `1.2619` | N/A |
-| *Prior prototype: `OPERA-Quat` (`v8`)* | `4608×2` | `384.8M` | `7.70 GB` | `1.78×10¹⁹` | `1.2279` | N/A |
-| **`OPERA-BPE` *(BPE 16k, pe=none)*** | **`512×3`** | **`31.30M`** | **`0.63 GB`** | **`1.18×10¹⁷`** | **`1.1839`** | N/A |
-| `Transformer-BPE` *(BPE 16k, RoPE)* | `256×3..1024×3` | `10.8M..71.4M` | `0.22..1.43 GB` | `1.40e16..6.10e17` | `1.3667..1.0950` | N/A |
+| OPERA-Byte (1024×3) | Bytes | 56.4M | **38.0%** / **32.8%** | 37.0% / 38.8% | 19.6% / 17.8% | 49.6% / 51.8% |
+| Transformer-Byte (RoPE, 1280×3) | Bytes | 59.7M | 37.3% / 31.7% | 36.1% / 36.4% | 21.3% / 16.5% | 51.0% / 51.7% |
+| OPERA-BPE (512×3) | BPE | 31.3M | 35.7% / 31.9% | 39.4% / 40.8% | 20.2% / 17.0% | 49.4% / 50.3% |
+| Transformer-BPE (RoPE, 1024×3) | BPE | 71.4M | 35.7% / 32.7% | **42.4%** / **45.1%** | 21.5% / 17.0% | **51.2%** / **52.3%** |
 
-- **Power-law fits (`L=3`):** `OPERA-Byte` follows $\mathrm{BPB} = 0.590 + 24.65\,C^{-0.0913}$ ($\mathrm{rmse}=0.0008$) vs. `Transformer-Byte` at $0.679 + 25.02\,C^{-0.0926}$ ($\mathrm{rmse}=0.0006$), giving a **`3.53x` compute efficiency** (`~1.85x` real wall-clock convergence speedup accounting for kernel time).
-- **3-seed separation at `~15M` (`seeds {42, 43, 44}`):** `OPERA-Byte` (`384×6`: `1.3456, 1.3465, 1.3457` -> `1.3459 ± 0.0005`) beats `Transformer-Byte` (`640×3`: `1.4309, 1.4283, 1.4301` -> `1.4298 ± 0.0013`) by **`-0.0839` BPB (`58.9 σ`)**.
-- **BPE parity (`OPERA-BPE`):** On identical `16k`-vocab BPE tokens ($T = 1{,}024$), `OPERA-BPE` (`1.1839` BPB) beats the `Transformer-BPE` iso-FLOP fit (`1.1926` BPB) by `-0.0087` BPB (`1.13x` compute efficiency).
+### 3. No-Tree Attribution (OPERA w/o Tree) & `OperaDecoder` / Flash-Decoder State
 
-### 2. `16,384`-Byte (`16x` Context) Zero-Shot Extrapolation & Zero-Shot Downstream Accuracy
+- **Retrained no-tree control (+18.0%–18.9% extra Gated DeltaNet heads, shared stem and recipe):** At 32M (768×3), OPERA w/o Tree retains 88.6% of the 1K BPB gap over Transformer-Byte (reflecting the entire shared architecture and recipe without the tree, not Gated DeltaNet alone) and also extrapolates nearly flatly to 16K (1.006x at 32.1M, 0.998x at 14.4M). On the wider single-seed rungs, full OPERA-Byte leads by −0.0049 BPB (512×3) and −0.0063 BPB FW / −0.0139 BPB OOD SimpleWiki (768×3); narrow depth (384×6) reverses slightly (+0.0031). Multi-seed replication at 512×3 and 768×3 is needed to quantify training-seed variance on those differences. On the 0..15 leading-space byte-shift probe (64 docs), OPERA-Byte shows negligible shift variance (SD = 0.00060 at 512×3, 0.00149 at 768×3); zeroing `sheaf_cob` post-training raises SD by 2.80x / 2.30x.
+- **Post-training circuit zeroing (5.68M 9k checkpoint):** Distinct from retrained ablations, zeroing modules inside a trained network measures co-adaptation dependence: zeroing Gated DeltaNet adds +2.6619 BPB, and zeroing the Fenwick prefix $p_t$ across both $W_{\text{mix}}p_t$ and $(x_t - p_{t-1})$ causes +1.5558 BPB degradation (exceeding SwiGLU at +1.1622, byte stem at +0.3811, and 4-tap conv at +0.2913).
+- **Incremental decode state & latency:** On Apple M4 CPU (4 threads, fp32, `--no-fast`), 56.4M OPERA-Byte (1024×3) carries 531,776 elements (2.03 MiB fp32 / 1.01 MiB bf16-equivalent) at 65,536 bytes and decodes at 9.56 ms/byte, vs. 1,536.0 MiB fp32 and 23.65 ms/byte for a width-matched 1024×3 KV cache (757x smaller same-dtype, 2.47x faster). On A100-40GB (`batch=1`, fp32; [`docs/figures/flash_decoder_a100_summary.json`](docs/figures/flash_decoder_a100_summary.json)), Flash-Decoder (`fast=True, cache_fold=True, cuda_graph=True`) holds 0.80–0.81 ms/byte across 256–65,536 bytes (2.204 MiB vs. 1,536.0 MiB, 697x smaller, 3.04x–34.84x faster than `KVDecoder`) at 1024×3, and 2.40–2.58 ms/byte (8.054 vs. 5,632.0 MiB, 699x smaller, 3.43x–40.87x faster) on an architectural 202.9M 1024×11 target.
+- **Reproduce all scaling runs, 16k probes, and downstream evals:** [`colab/OPERA_v11_Scale.ipynb`](colab/OPERA_v11_Scale.ipynb), [`colab/OPERA_v11_Paper_Completion.ipynb`](colab/OPERA_v11_Paper_Completion.ipynb), and [`experiments/ladder.py`](experiments/ladder.py).
 
-Evaluated position-by-position on `128` held-out FineWeb-Edu documents (`16,384` bytes each) after training strictly at $T = 1{,}024$:
-
-| Context Band (Bytes) | Ratio | `56.4M` `OPERA-Byte` (`pe=none`) | `59.7M` `Transformer-Byte` (`RoPE+QKNorm`) | `OPERA` Advantage |
-|---|---:|---:|---:|---:|
-| `1 - 1,024` *(in-length)* | `1x` | **`1.1318`** (`1.000x`) | `1.1945` (`1.000x`) | `-0.0627` |
-| `1,025 - 2,048` | `2x` | **`1.1122`** (`0.983x`) | `1.1900` (`0.996x`) | `-0.0778` |
-| `2,049 - 4,096` | `4x` | **`1.1250`** (`0.994x`) | `1.2779` (`1.070x`) | `-0.1529` |
-| `4,097 - 8,192` | `8x` | **`1.1437`** (`1.010x`) | `1.9304` (`1.616x`) | **`-0.7867`** |
-| **`8,193 - 16,384`** | **`16x`** | **`1.1496`** (`1.016x`) | **`3.1103`** (`2.604x`) | **`-1.9607` BPB** |
-
-Zero-shot byte-length-normalized accuracy (`acc_bpb` / `acc_raw`, `n = 1,000` items per task via `experiments/eval_downstream_bytes.py`):
-
-| Model (`~31M-71M`, `r = 20`) | Mode | Params | HellaSwag (`bpb`/`raw`) | ARC-Easy (`bpb`/`raw`) | ARC-Chal (`bpb`/`raw`) | WinoGrande (`bpb`/`raw`) |
-|---|---|---:|---:|---:|---:|---:|
-| **`OPERA-Byte` (`1024×3`)** | **Bytes** | `56.4M` | **`38.0%`** / **`32.8%`** | `37.0%` / `38.8%` | `19.6%` / `17.8%` | `49.6%` / `51.8%` |
-| `Transformer-Byte` (`RoPE`, `1280×3`) | Bytes | `59.7M` | `37.3%` / `31.7%` | `36.1%` / `36.4%` | `21.3%` / `16.5%` | `51.0%` / `51.7%` |
-| `OPERA-BPE` (`512×3`) | BPE | `31.3M` | `35.7%` / `31.9%` | `39.4%` / `40.8%` | `20.2%` / `17.0%` | `49.4%` / `50.3%` |
-| `Transformer-BPE` (`RoPE`, `1024×3`) | BPE | `71.4M` | `35.7%` / `32.7%` | **`42.4%`** / **`45.1%`** | `21.5%` / `17.0%` | **`51.2%`** / **`52.3%`** |
-
-### 3. Pure-SSM Attribution (`OPERA w/o Tree`) & `OperaDecoder` State Footprint
-
-- **Tree vs. Pure-SSM (`Gated DeltaNet-Byte`, `<=0.73%` param diff):** At `d = 320`, both families tie (`1.5214` vs. `1.5212`); once width reaches $d \ge 512$–$768$, placing the Fenwick Spinor Tree + Sheaf Coboundary upstream of `Gated DeltaNet` pulls ahead monotonically: **`-0.0049` BPB (`~10 σ`)** at `512×3`, widening to **`-0.0063` BPB (`~12.6 σ`)** on FineWeb and **`-0.0139` BPB (`>20 σ`, `1.27x` compute)** out-of-distribution on SimpleWiki at `768×3` (`32M`).
-- **11-way surgical circuit knockout (`5.68M` checkpoint):** Zeroing `Gated DeltaNet` adds `+2.6619` BPB (`~90%` of the `1k` gain over attention), while zeroing the Fenwick Spinor Tree prefix across both $W_{\text{mix}}p_t$ and $(x_t - p_{t-1})$ causes **`+1.5558` BPB** damage (exceeding `SwiGLU` at `+1.1622`, `Byte Stem` at `+0.3811`, and `4-Tap Conv` at `+0.2913`) because fast-weight keys and values anchor directly onto the differential Fenwick coordinate frame.
-- **Reproduce all scaling runs, `16k` probes, and downstream evals:** [`colab/OPERA_v11_Scale.ipynb`](colab/OPERA_v11_Scale.ipynb), [`colab/OPERA_v11_Paper_Completion.ipynb`](colab/OPERA_v11_Paper_Completion.ipynb), and [`experiments/ladder.py`](experiments/ladder.py).
-
-![Incremental decode cache memory and per-token latency up to 65,536 bytes on NVIDIA L4](docs/figures/bench_decode_d2048_L4.png)
+![Canonical OPERA-Byte (v11, d=1024, L=3, 56.4M) incremental decode state and Apple M4 CPU latency vs. width-matched RoPE Transformer KV cache up to 65,536 bytes](docs/figures/bench_decode_v11_d1024_L3.png)
 
 ## What's in the package
 
@@ -128,11 +137,14 @@ Zero-shot byte-length-normalized accuracy (`acc_bpb` / `acc_raw`, `n = 1,000` it
   plus the functional helpers (`fenwick_blocks`, quaternion ops,
   `geometric_product`, `associative_scan`, `count_params`).
 - **`opera_lm.incremental`**: `OperaDecoder` for Fenwick-incremental
-  decoding at O(L log T) compose nodes per token (vs. O(L T log T) for a
-  full re-forward; `0.28 MiB` state vs. `2,048 MiB` KV cache at `T=65,536`).
-  Supports both legacy folds and full `OPERA` (`sheaf_seq`, `GDelta` `P=32`,
-  `byte_stem_dim`, `DenseStream`, `V0-lerp`, `Peri-LN`). Exact vs. the full
-  forward (selftested, atol 1e-5); `fold_mode='left'` only.
+  decoding at O(L log T) worst-case composes per token (O(L) amortized with
+  cached prefix folds; `531,776` elements = `2.03 MiB` fp32 minimal state,
+  `757x` smaller than a width-matched `1,536.0 MiB` fp32 1024×3 KV cache at
+  `T=65,536`). Supports `fast=True, cache_fold=True, cuda_graph=True`
+  (Flash-Decoder: `2.204 MiB` fp32, `0.80–0.81 ms/byte` on A100-40GB) and both
+  legacy folds and full OPERA (`sheaf_seq`, `GDelta` `P=32`, `byte_stem_dim`,
+  `DenseStream`, `V0-lerp`, `Peri-LN`). Exact vs. the full forward (selftested,
+  atol 1e-5); `fold_mode='left'` only.
 - **`opera_lm.muon`**: `Muon` (Newton-Schulz orthogonalized momentum,
   batched per 3×3 map for `rot_free`) + `split_muon_params` (including
   exclusions for conv taps, norms, and decay logits).
@@ -149,9 +161,15 @@ Zero-shot byte-length-normalized accuracy (`acc_bpb` / `acc_raw`, `n = 1,000` it
   kernels for the compose node; used only when `use_metal=True`.
 - **`opera_lm.triton_kernel`**: fused CUDA Triton kernels for the compose
   node (`fused_node_triton`), overflow-safe activation (`fused_act_triton`),
-  and selective-erase `Gated Delta-Rule` (`gdelta_triton`, `P in {4, 8, 16,
-  32}`, chunked-16 checkpointed backward), with `torch.library.custom_op`
-  wrappers under `OPERA_TRITON_CUSTOM_OP=1` for `torch.compile` safety;
+  selective-erase `Gated Delta-Rule` (`gdelta_triton`, `P in {4, 8, 16, 32}`,
+  chunked-16 checkpointed backward), and **`Flash-OPERA v3.1`**
+  (`use_triton_v3=True` / `--triton-v3`: 3-stage parallel chunk-32 WY
+  `gdelta_triton_v3`, `1.66x` faster, and chunked-row register-fused
+  `fused_node_norm_act_pair_triton_v3`, `2.31x` faster, delivering `1.27x-1.89x`
+  end-to-end compiled training-step speedups on A100), single-step
+  Flash-Decoder inference kernels (`decode_node_v3_triton` and
+  `decode_gdelta_step_triton`), and `torch.library.custom_op` wrappers under
+  `OPERA_TRITON_CUSTOM_OP=1` for `torch.compile` safety;
   `python -m opera_lm.triton_kernel --test` checks them against reference.
 - **`opera_lm.hmem_kernel`**: row-parallel SIMD Metal kernels (`mps`) and
   Triton dispatch (`cuda`) for selective-erase `GDelta` (`gdelta_core`,
@@ -163,6 +181,9 @@ Zero-shot byte-length-normalized accuracy (`acc_bpb` / `acc_raw`, `n = 1,000` it
   batch-stream resume.
 - **`opera_lm.reprs`**: byte / BPE corpus builders and the BPB
   conversion.
+- **`experiments/`**: scaling and evaluation scripts including
+  `ladder.py`, `eval_position.py`, `eval_downstream_bytes.py`,
+  `bench_decode.py`, `eval_haystack.py`, and `device_check.py`.
 
 ## Configuration reference
 
@@ -261,7 +282,7 @@ ids, lengths = ids[:, :T], lengths.clamp(max=T)
 
 | parameter | default | meaning |
 |---|---|---|
-| `norm_mode` | `'layer'` | node normalization: `'layer'`, `'rms'` (geometry-preserving global RMS + per-block gains), `'blockrms'` (SO(3)-equivariant per-block RMS) |
+| `norm_mode` | `'layer'` | node normalization: `'layer'` (active OPERA-v11 default), `'rms'` (geometry-preserving global RMS + per-block gains), `'blockrms'` (SO(3)-equivariant per-block RMS) |
 | `act_mode` | `'tanh'` | node activation: `'tanh'` (tanh+0.1x) or `'linear'` (equivariance-clean node) |
 | `node_residual` | `False` | gated residual across the compose node |
 | `lock_mode` | `'none'` | `'interference'` modulates fusion gates by children's geometric alignment (diagnostic lineage) |
@@ -388,9 +409,10 @@ python experiments/repr_study.py --arms v11c_bytestem_only_p32_pool_9k \
 
 **Honesty box.** The controlled `v10`/`v11` showdown above is single-seed at
 `~5.68M` params on the SimpleWiki packed byte pool (`73.7M` bytes). The full
-multi-rung `5.5M -> 71.4M` FineWeb-Edu 5-family scaling study, `3`-seed replication
-(`58.9 σ`), `16k` extrapolation, and pure-SSM attribution are reported in the
-[Headline Results](#headline-results-five-family-fineweb-edu-scaling-16k-extrapolation--attribution) section above (`colab/OPERA_v11_Scale.ipynb` and `colab/OPERA_v11_Paper_Completion.ipynb`).
+multi-rung 5.5M -> 71.4M FineWeb-Edu 5-architecture scaling study, 3-seed
+replication (Welch 95% CI [−0.0867, −0.0809]), 16k extrapolation, and no-tree
+attribution are reported in the
+[Headline Results](#headline-results-five-architecture-fineweb-edu-scaling-16k-extrapolation--attribution) section above (`colab/OPERA_v11_Scale.ipynb` and `colab/OPERA_v11_Paper_Completion.ipynb`).
 
 ## Current results (byte-level, Simple English Wikipedia)
 
@@ -529,8 +551,7 @@ byte-level model that has seen ~5 GB of text.
 
 Reproduce: run the notebook top to bottom; the ladder cell resumes
 finished rungs automatically. ~2,200 A100-hours would carry the curve to
-the 1B rung plus the matched baseline
-([compute request](docs/OPERA_Compute_Request.md)).
+the 1B rung plus the matched baseline.
 
 ## Earlier results: 22M params, word-level 10k vocab (the original matched protocol)
 
@@ -557,7 +578,7 @@ roadmap below, and numbers from the original split should be read with
 that caveat. (2) All results are ~22M params, single corpus, word-level
 vocab (not comparable to subword-tokenized literature PPLs). (3) At that early
 fold-only stage, OPERA was ~3× slower per step than the transformer and did not
-yet beat transformers; see the [Headline Results](#headline-results-five-family-fineweb-edu-scaling-16k-extrapolation--attribution)
+yet beat transformers; see the [Headline Results](#headline-results-five-architecture-fineweb-edu-scaling-16k-extrapolation--attribution)
 and [`OPERA-v11`](#opera-v11-sheaf-sequential-gdelta-and-byte-stem-dec-2026) sections above
 for the subsequent `sheaf_seq` + `GDelta` (`P=32`) + byte-stem architecture and
 fused Metal/Triton kernels.
@@ -614,9 +635,8 @@ writing (`docs/` contains the pre-registrations):
 
 ## Research record
 
-- [`docs/OPERA_Paper_Draft_v3.0.md`](docs/OPERA_Paper_Draft_v3.0.md): **Preprint manuscript** (*Position as Structure*) with full math, 5-family scaling, `16k` extrapolation, 11-way circuit knockout, and 98 references
+- **Preprint (2026):** Merna Hafez, *Position as Structure: Scaling Attention-Free, Position-Encoding-Free Language Models via Dyadic Fenwick Trees and Associative Fast-Weight Memory* (5-architecture FineWeb-Edu scaling, 16K extrapolation, no-tree control, Flash-Decoder benchmarks, and 107 references)
 - [`docs/OPERA_v11_Position_as_Structure_Math_Guide.md`](docs/OPERA_v11_Position_as_Structure_Math_Guide.md): **self-contained mathematical & implementation study guide**
-- [`docs/OPERA_Complete_Master_Guide_v1_to_v11.md`](docs/OPERA_Complete_Master_Guide_v1_to_v11.md): **full project chronicle (`v1` to `v11`)**, verified scorecard, falsification archive, and systems handbook
 - [`docs/OPERA_Architecture_Ledger.md`](docs/OPERA_Architecture_Ledger.md): **current experimental ledger** (Stages 0–5, `OPERA-v10`, and `OPERA-v11` `3k`/`9k` ablations & forensics)
 - [`docs/OPERA_v10_Theoretical_Revision_prereg.md`](docs/OPERA_v10_Theoretical_Revision_prereg.md) & [`docs/OPERA_v11_Bottleneck_Ablations_prereg.md`](docs/OPERA_v11_Bottleneck_Ablations_prereg.md): **v10/v11 derivations & `9k` Chinchilla showdown**
 - [`docs/OPERA_Stage4_Frontier_prereg.md`](docs/OPERA_Stage4_Frontier_prereg.md), [`docs/OPERA_Stage5_HOPERA_prereg.md`](docs/OPERA_Stage5_HOPERA_prereg.md), [`docs/OPERA_Lattice_prereg.md`](docs/OPERA_Lattice_prereg.md), [`docs/OPERA_GDelta_prereg.md`](docs/OPERA_GDelta_prereg.md): pre-registered design & diagnostic logs from `GDelta` through `sheaf_seq`
@@ -651,8 +671,7 @@ writing (`docs/` contains the pre-registrations):
 
 @software{hafez2026opera,
   author = {Hafez, Merna},
-  title  = {OPERA-LM: Spinor Fenwick-Tree Language Modeling with No
-            Positional Encodings},
+  title  = {OPERA-LM: Attention-Free, Position-Encoding-Free Byte Language Modeling via Dyadic Fenwick Trees and Fast-Weight Memory},
   year   = {2026},
   url    = {https://github.com/Merna-Khalid/OPERA-LM}
 }

@@ -1,0 +1,69 @@
+{
+  "source_notebook": "OPERA_Fast_Decoder_Test_done.ipynb",
+  "git_commit": "df05aad",
+  "hardware": "NVIDIA A100-SXM4-40GB",
+  "torch_version": "2.14.1+cu130",
+  "cuda_version": "13.0",
+  "triton_version": "3.8.0",
+  "dtype": "fp32",
+  "batch": 1,
+  "window": 64,
+  "parity": {
+    "decode_node_v3_triton_err": 2.83e-07,
+    "decode_gdelta_step_triton_err": 1.19e-07,
+    "v11_fp32": {
+      "vs_forward": 1.43e-06,
+      "vs_legacy": 8.94e-07,
+      "fold_vs_nofold": 0.0
+    },
+    "v10tok_fp32": {
+      "vs_forward": 1.67e-06,
+      "vs_legacy": 8.94e-07,
+      "fold_vs_nofold": 0.0
+    },
+    "gdnotree_fp32": {
+      "vs_forward": 9.83e-07,
+      "vs_legacy": 5.96e-07,
+      "fold_vs_nofold": 0.0
+    },
+    "v11_bf16_max_err": 0.0267,
+    "fullgraph_compile_err": 4.62e-07,
+    "cuda_graph_replay": {
+      "n_graphs": 14,
+      "max_err": 7.75e-07
+    }
+  },
+  "benchmarks": {
+    "d1024_L3": {
+      "opera_params_m": 56.4,
+      "transformer_params_m": 38.3,
+      "minimal_state_elements_65k": 531776,
+      "fold_cache_added_65k": 46080,
+      "with_fold_cache_elements_65k": 577856,
+      "tf_kv_elements_65k": 402653184,
+      "rows": {
+        "256":   {"legacy_ms": 19.86, "fast_fold_ms": 6.04, "cuda_graph_ms": 0.80, "tf_kv_ms": 2.44,  "opera_mib": 2.017, "tf_mib": 6.0,    "cg_vs_legacy_x": 24.9, "cg_vs_tf_x": 3.05},
+        "1024":  {"legacy_ms": 24.98, "fast_fold_ms": 6.01, "cuda_graph_ms": 0.80, "tf_kv_ms": 2.43,  "opera_mib": 2.064, "tf_mib": 24.0,   "cg_vs_legacy_x": 31.2, "cg_vs_tf_x": 3.04},
+        "4096":  {"legacy_ms": 30.30, "fast_fold_ms": 6.12, "cuda_graph_ms": 0.81, "tf_kv_ms": 2.92,  "opera_mib": 2.111, "tf_mib": 96.0,   "cg_vs_legacy_x": 37.6, "cg_vs_tf_x": 3.60},
+        "16384": {"legacy_ms": 35.85, "fast_fold_ms": 6.16, "cuda_graph_ms": 0.81, "tf_kv_ms": 7.82,  "opera_mib": 2.157, "tf_mib": 384.0,  "cg_vs_legacy_x": 44.2, "cg_vs_tf_x": 9.65},
+        "65536": {"legacy_ms": 40.82, "fast_fold_ms": 6.27, "cuda_graph_ms": 0.81, "tf_kv_ms": 28.22, "opera_mib": 2.204, "tf_mib": 1536.0, "cg_vs_legacy_x": 50.1, "cg_vs_tf_x": 34.84}
+      }
+    },
+    "d1024_L11": {
+      "note": "Randomly initialized architectural scaling target (.eval()) for systems throughput and state-memory benchmarking.",
+      "opera_params_m": 202.9,
+      "transformer_params_m": 139.1,
+      "minimal_state_elements_65k": 1942336,
+      "fold_cache_added_65k": 168960,
+      "with_fold_cache_elements_65k": 2111296,
+      "tf_kv_elements_65k": 1476395008,
+      "rows": {
+        "256":   {"legacy_ms": 73.84,  "fast_fold_ms": 21.50, "cuda_graph_ms": 2.40, "tf_kv_ms": 8.51,   "opera_mib": 7.366, "tf_mib": 22.0,   "cg_vs_legacy_x": 30.8, "cg_vs_tf_x": 3.55},
+        "1024":  {"legacy_ms": 93.52,  "fast_fold_ms": 21.74, "cuda_graph_ms": 2.41, "tf_kv_ms": 8.47,   "opera_mib": 7.538, "tf_mib": 88.0,   "cg_vs_legacy_x": 38.8, "cg_vs_tf_x": 3.51},
+        "4096":  {"legacy_ms": 113.67, "fast_fold_ms": 22.29, "cuda_graph_ms": 2.54, "tf_kv_ms": 8.72,   "opera_mib": 7.710, "tf_mib": 352.0,  "cg_vs_legacy_x": 44.7, "cg_vs_tf_x": 3.43},
+        "16384": {"legacy_ms": 133.56, "fast_fold_ms": 22.90, "cuda_graph_ms": 2.58, "tf_kv_ms": 26.73,  "opera_mib": 7.882, "tf_mib": 1408.0, "cg_vs_legacy_x": 51.8, "cg_vs_tf_x": 10.36},
+        "65536": {"legacy_ms": 151.79, "fast_fold_ms": 22.59, "cuda_graph_ms": 2.46, "tf_kv_ms": 100.54, "opera_mib": 8.054, "tf_mib": 5632.0, "cg_vs_legacy_x": 61.8, "cg_vs_tf_x": 40.87}
+      }
+    }
+  }
+}

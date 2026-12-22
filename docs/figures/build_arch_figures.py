@@ -1,14 +1,19 @@
 """Architecture diagrams for the OPERA paper (docs/figures/arch_*.{svg,png}).
 
-  conda run -n opera-kagri python docs/figures/build_arch_figures.py
+  python docs/figures/build_arch_figures.py
 
-Five figures, drawn to match opera_lm/model.py (forward, _layer_body,
-_compose / compose_pair_batch, _hmem_read) and opera_lm/incremental.py:
-  arch_overview   one layer: tree + Fenwick readout + memory, cross-MLP, blend
-  arch_node       the compose node
-  arch_fenwick    prefix states from Fenwick blocks (position is structure)
-  arch_memory     the gated holographic memory, one step
-  arch_decode     incremental decoding: what one appended byte touches
+Drawn to match the canonical active v11 implementation in opera_lm/model.py
+(opera_v11_arch_kwargs: block_mode='sheaf_seq', node_product='none',
+trim_fusion_gate=True, norm_mode='layer', fold_impl='downsweep',
+hmem_rule='gdelta', hmem_delta_p=32, peri_ln=True, dense_stream='convex',
+hmem_v0_lerp=True, byte_stem_dim=round(112*d/320/16)*16, ffn_type='swiglu',
+ffn_dim=d) and opera_lm/incremental.py:
+
+  arch_overview   one sheaf_seq layer (serial tree -> delta memory -> SwiGLU)
+  arch_node       4D block-gated compose node (rot_free, node_product='none')
+  arch_fenwick    prefix states from Fenwick blocks (downsweep work count)
+  arch_memory     rank-32 selective-erase Gated DeltaNet + V0-lerp, one step
+  arch_decode     incremental decoding: what appending one byte touches
 """
 import os
 
@@ -32,7 +37,7 @@ HILITE = ('#ffe9a8', '#c98a00')
 NEW = ('#d4f5dc', '#1f9d55')
 
 
-def canvas(w, h, scale=0.78):
+def canvas(w, h, scale=0.80):
     fig, ax = plt.subplots(figsize=(w * scale, h * scale))
     ax.set_xlim(0, w)
     ax.set_ylim(0, h)
@@ -41,15 +46,16 @@ def canvas(w, h, scale=0.78):
     return fig, ax
 
 
-def box(ax, x, y, w, h, text, colors=NEUTRAL, fs=10, weight='normal',
+def box(ax, x, y, w, h, text, colors=NEUTRAL, fs=9.5, weight='normal',
         ls='-', lw=1.3, color=INK, align='center'):
     fc, ec = colors
-    ax.add_patch(FancyBboxPatch((x, y), w, h, boxstyle='round,pad=0.02,rounding_size=0.12',
+    ax.add_patch(FancyBboxPatch((x, y), w, h,
+                                boxstyle='round,pad=0.02,rounding_size=0.14',
                                 fc=fc, ec=ec, lw=lw, ls=ls))
     if text:
-        tx = x + w / 2 if align == 'center' else x + 0.15
+        tx = x + w / 2 if align == 'center' else x + 0.16
         ax.text(tx, y + h / 2, text, ha=align, va='center', fontsize=fs,
-                weight=weight, color=color, linespacing=1.35)
+                weight=weight, color=color, linespacing=1.32)
 
 
 def arrow(ax, p, q, color=INK, lw=1.3, rad=0.0, ls='-', head=True):
@@ -64,7 +70,7 @@ def line(ax, pts, color=INK, lw=1.3, ls='-'):
     ax.plot(xs, ys, color=color, lw=lw, ls=ls, solid_capstyle='round')
 
 
-def op(ax, x, y, sym, colors=NEUTRAL, r=0.26, fs=12):
+def op(ax, x, y, sym, colors=NEUTRAL, r=0.25, fs=12):
     fc, ec = colors
     ax.add_patch(Circle((x, y), r, fc=fc, ec=ec, lw=1.3))
     ax.text(x, y, sym, ha='center', va='center', fontsize=fs, color=INK)
@@ -80,129 +86,195 @@ def save(fig, name):
 
 # --------------------------------------------------------------------------
 def fig_overview():
-    W, H = 11.0, 14.0
-    fig, ax = canvas(W, H)
-    ax.text(W / 2, H - 0.35, 'OPERA: one layer', ha='center', fontsize=14,
-            weight='bold', color=INK)
-    ax.text(W / 2, H - 0.85, 'no attention  ·  no tokenizer  ·  no positional encoding',
-            ha='center', fontsize=10, color=MUTED)
+    W, H = 12.8, 16.8
+    fig, ax = canvas(W, H, scale=0.76)
+    cx = W / 2 + 0.25
+    ax.text(W / 2, H - 0.36, 'OPERA: one layer (serial sheaf_seq)', ha='center',
+            fontsize=14, weight='bold', color=INK)
+    ax.text(W / 2, H - 0.82,
+            'no attention  ·  no tokenizer  ·  no positional encoding  ·  3 residual sublayers/layer',
+            ha='center', fontsize=9.6, color=MUTED)
 
-    # input bytes
+    # Input UTF-8 bytes
     chars = ['T', 'h', 'e', '␣', 'c', 'a', 't']
-    x0 = W / 2 - len(chars) * 0.62 / 2
+    x0 = cx - len(chars) * 0.62 / 2
     for i, c in enumerate(chars):
-        box(ax, x0 + i * 0.62, 0.35, 0.5, 0.5, c, NEUTRAL, fs=11)
-    ax.text(x0 - 0.25, 0.6, 'raw UTF-8 bytes', ha='right', va='center',
+        box(ax, x0 + i * 0.62, 0.25, 0.50, 0.48, c, NEUTRAL, fs=10.5)
+    ax.text(x0 - 0.22, 0.49, 'raw UTF-8 bytes', ha='right', va='center',
             fontsize=9, color=MUTED)
-    box(ax, 3.3, 1.35, 4.4, 0.7, 'byte embedding  (259 ids)', NEUTRAL)
-    arrow(ax, (5.5, 0.9), (5.5, 1.35))
 
-    # layer frame
-    ly0, ly1 = 2.6, 10.55
-    box(ax, 0.35, ly0, W - 0.7, ly1 - ly0, '', ('#ffffff', '#9ca3af'), ls='--', lw=1.1)
-    ax.text(0.6, ly1 - 0.3, 'layer ℓ   (× L)', fontsize=10, weight='bold', color=MUTED)
-    ax.text(5.65, 2.42, 'stream  $s$', ha='left', fontsize=9.5, color=INK)
-    arrow(ax, (5.5, 2.05), (5.5, 2.95))
+    # Embedding + Multi-Scale Causal Gated Byte-Ngram Stem
+    box(ax, cx - 2.6, 1.05, 5.2, 0.56,
+        'byte embedding (259 ids, $d = 4\\,n_b$)', NEUTRAL, fs=9.4)
+    arrow(ax, (cx, 0.75), (cx, 1.03))
 
-    # split to tree and memory
-    line(ax, [(5.5, 2.95), (5.5, 3.25)])
-    line(ax, [(3.05, 3.25), (7.95, 3.25)])
-    arrow(ax, (3.05, 3.25), (3.05, 3.6))
-    arrow(ax, (7.95, 3.25), (7.95, 3.6))
+    box(ax, cx - 4.15, 1.92, 8.3, 0.82,
+        'multi-scale causal gated byte-ngram stem  (disabled for BPE)\n'
+        '$e + \\mathrm{RMSNorm}_{\\mathrm{peri}}(W_{\\mathrm{out}}(\\mathrm{SiLU}(\\mathrm{DWConv}_3(u_s)) \\odot \\mathrm{DWConv}_5(v_s)))$',
+        NEUTRAL, fs=8.8)
+    arrow(ax, (cx, 1.63), (cx, 1.90))
 
-    box(ax, 1.0, 3.6, 4.1, 1.45,
-        'binary tree, bottom-up\ncompose node at every pair\n(level $k$ = spans of $2^k$ bytes)',
-        TREE, fs=9.5)
-    box(ax, 1.0, 5.55, 4.1, 1.25,
-        'Fenwick readout\nprefix state per position:\nfold of ≤ ⌈log₂ n⌉+1 tree nodes',
-        TREE, fs=9.5)
-    arrow(ax, (3.05, 5.05), (3.05, 5.55))
+    # Layer box
+    ly0, ly1 = 3.15, 13.72
+    box(ax, 0.35, ly0, W - 0.70, ly1 - ly0, '',
+        ('#ffffff', '#9ca3af'), ls='--', lw=1.15)
+    ax.text(0.55, ly1 - 0.16,
+            'layer $\\ell$  ($\\times L$)\n'
+            '$\\mathrm{RMSNorm}_{\\mathrm{peri}}$ $1/\\sqrt{3L}$, FFN $W_{\\mathrm{out}}$ $1/\\sqrt{2L}$',
+            fontsize=8.2, weight='bold', color=MUTED, va='top', linespacing=1.30)
 
-    box(ax, 5.9, 3.6, 4.1, 3.2,
-        'gated holographic memory\n\nwrite: bind $k_{t-1}\\otimes v_t$\n'
-        'forget: decay $\\lambda_t$ (content-\ndependent, per slot)\n'
-        'read: unbind $\\bar{k}_t\\otimes M_t$\n\nstate: nb quaternions (fixed)',
-        MEM, fs=9.5)
+    # DenseStream + 4-tap stream DWConv
+    arrow(ax, (cx, 2.76), (cx, 3.55))
+    box(ax, cx - 3.9, 3.57, 7.8, 0.62,
+        'convex DenseStream ($\\ell \\geq 1$)  $\\to$  4-tap causal stream DWConv',
+        NEUTRAL, fs=9.1)
 
-    op(ax, 5.5, 7.45, '+')
-    arrow(ax, (3.05, 6.8), (5.24, 7.45), rad=-0.25)
-    arrow(ax, (7.95, 6.8), (5.76, 7.45), rad=0.25)
-    ax.text(5.85, 7.75, 'prefix state', fontsize=9, color=MUTED)
+    # Residual backbone coordinates (clean left gutter with zero overlap)
+    rx = 1.05
 
-    box(ax, 3.6, 8.05, 3.8, 0.65, 'cross-MLP  (position-wise)', MIX, fs=9.5)
-    arrow(ax, (5.5, 7.71), (5.5, 8.05))
-    box(ax, 3.1, 9.15, 4.8, 0.85,
-        'blend gate\n$s \\leftarrow g\\cdot\\mathrm{MLP} + (1-g)\\cdot s$', MIX, fs=9.5)
-    arrow(ax, (5.5, 8.7), (5.5, 9.15))
-    # skip connection: the stream into the blend
-    line(ax, [(5.5, 3.0), (0.75, 3.0), (0.75, 9.57)], color=MIX[1], lw=1.2)
-    arrow(ax, (0.75, 9.57), (3.1, 9.57), color=MIX[1], lw=1.2)
-    ax.text(0.95, 9.72, 'stream (skip)', fontsize=8.5, color=MIX[1])
+    # ---------------- Sublayer 1: 4D Block-Gated Fenwick Tree + Transport Diff
+    arrow(ax, (cx, 4.21), (cx, 4.65))
+    line(ax, [(cx, 4.44), (rx, 4.44), (rx, 7.05)], color=TREE[1], lw=1.35)
+    arrow(ax, (rx, 7.05), (cx - 0.27, 7.05), color=TREE[1], lw=1.35)
+    ax.text(rx + 0.14, 5.75, 'residual\nstream $h$', fontsize=8.0,
+            color=TREE[1], va='center')
 
-    arrow(ax, (5.5, 10.0), (5.5, 11.0))
-    ax.text(5.65, 10.3, 'next layer / head', fontsize=8.5, color=MUTED)
-    box(ax, 3.1, 11.0, 4.8, 0.7, 'stream norm → byte head', HEAD, fs=9.5)
-    arrow(ax, (5.5, 11.7), (5.5, 12.05))
-    ax.text(5.5, 12.25, 'next-byte distribution (259)', ha='center', fontsize=9.5,
-            color=INK)
+    box(ax, cx - 3.5, 4.67, 7.0, 0.44,
+        'Pre-LN:  $x = \\mathrm{LayerNorm}(h)$', TREE, fs=9.0)
+    arrow(ax, (cx, 5.13), (cx, 5.38))
+    box(ax, cx - 4.30, 5.40, 8.60, 0.64,
+        'bottom-up dyadic tree + top-down downsweep Fenwick fold\n'
+        '$p_t$ from $\\leq \\lfloor\\log_2 t\\rfloor+1$ blocks  ($\\mathcal{O}(T)$ composes/layer; $2T - \\log_2 T - 2$ for $T=2^K$)',
+        TREE, fs=8.35)
+    arrow(ax, (cx, 6.06), (cx, 6.29))
+    box(ax, cx - 3.95, 6.31, 7.9, 0.48,
+        'sheaf-inspired diff:  $\\mathrm{RMSNorm}_{\\mathrm{peri}}(W_{\\mathrm{mix}}\\,p_t + W_{\\mathrm{cob}}(x_t - p_{t-1}))$',
+        TREE, fs=8.7)
+    op(ax, cx, 7.05, '+', TREE, r=0.23, fs=12)
+    arrow(ax, (cx, 6.81), (cx, 6.82))
+    ax.text(cx + 0.38, 7.05, '$x_{\\mathrm{frame},t}$', fontsize=9.2,
+            va='center', color=INK)
+
+    # ---------------- Sublayer 2: Rank-32 Selective-Erase Gated DeltaNet
+    arrow(ax, (cx, 7.30), (cx, 7.75))
+    line(ax, [(cx, 7.53), (rx, 7.53), (rx, 10.30)], color=MEM[1], lw=1.35)
+    arrow(ax, (rx, 10.30), (cx - 0.27, 10.30), color=MEM[1], lw=1.35)
+    ax.text(rx + 0.14, 8.95, 'skip\n$x_{\\mathrm{frame}}$', fontsize=8.0,
+            color=MEM[1], va='center')
+
+    box(ax, cx - 3.95, 7.77, 7.9, 0.44,
+        'Pre-norm:  $u_{\\mathrm{mem},t} = \\mathrm{RMSNorm}(x_{\\mathrm{frame},t})$',
+        MEM, fs=9.0)
+    arrow(ax, (cx, 8.23), (cx, 8.47))
+    box(ax, cx - 4.10, 8.49, 8.2, 0.80,
+        'rank-32 selective-erase Gated DeltaNet ($H$ heads, $P=32$, 4-tap DWConv)\n'
+        '$S_t = a_t S_{t-1}(I_{32} - \\beta_t k_{t-1}k_{t-1}^\\top) + \\beta_t v_t k_{t-1}^\\top$,  $r_t = S_t k_t$  (+ V0-lerp for $\\ell \\geq 1$)',
+        MEM, fs=8.45)
+    arrow(ax, (cx, 9.31), (cx, 9.54))
+    box(ax, cx - 3.95, 9.56, 7.9, 0.46,
+        '$\\mathrm{RMSNorm}_{\\mathrm{peri}}(\\gamma_\\ell \\odot W_o\\,\\mathrm{LayerNorm}_{32H}(r_t))$',
+        MEM, fs=8.9)
+    op(ax, cx, 10.30, '+', MEM, r=0.23, fs=12)
+    arrow(ax, (cx, 10.04), (cx, 10.07))
+    ax.text(cx + 0.38, 10.30, '$h_{\\mathrm{mid},t}$', fontsize=9.2,
+            va='center', color=INK)
+
+    # ---------------- Sublayer 3: SwiGLU FFN
+    arrow(ax, (cx, 10.55), (cx, 11.00))
+    line(ax, [(cx, 10.78), (rx, 10.78), (rx, 12.82)], color=MIX[1], lw=1.35)
+    arrow(ax, (rx, 12.82), (cx - 0.27, 12.82), color=MIX[1], lw=1.35)
+    ax.text(rx + 0.14, 11.82, 'skip\n$h_{\\mathrm{mid}}$', fontsize=8.0,
+            color=MIX[1], va='center')
+
+    box(ax, cx - 3.5, 11.02, 7.0, 0.44,
+        'Pre-LN:  $u_{\\mathrm{ffn},t} = \\mathrm{LayerNorm}(h_{\\mathrm{mid},t})$',
+        MIX, fs=9.0)
+    arrow(ax, (cx, 11.48), (cx, 11.72))
+    box(ax, cx - 4.15, 11.74, 8.30, 0.56,
+        'SwiGLU FFN  ($d_{\\mathrm{ffn}} = d$, $W_{\\mathrm{out}}$ at $1/\\sqrt{2L}$)  $\\to$  $\\mathrm{RMSNorm}_{\\mathrm{peri}}$',
+        MIX, fs=8.85)
+    op(ax, cx, 12.82, '+', MIX, r=0.23, fs=12)
+    arrow(ax, (cx, 12.32), (cx, 12.57))
+    ax.text(cx + 0.38, 12.82, '$h_{\\mathrm{out},t}$', fontsize=9.2,
+            va='center', color=INK)
+
+    # Output head
+    arrow(ax, (cx, 13.07), (cx, 14.12))
+    ax.text(cx + 0.18, 13.86, 'next layer / head', fontsize=8.4, color=MUTED)
+    box(ax, cx - 3.1, 14.14, 6.2, 0.68,
+        'Stream LayerNorm($d$)  $\\to$  byte head (259)\n'
+        '(+ training-only MTP-4 adapters, discarded at inference)',
+        HEAD, fs=8.8)
+    arrow(ax, (cx, 14.84), (cx, 15.20))
+    ax.text(cx, 15.46, 'next-byte distribution (259 logits)', ha='center',
+            fontsize=9.4, color=INK)
+
     save(fig, 'arch_overview')
 
 
 # --------------------------------------------------------------------------
 def fig_node():
-    W, H = 11.0, 12.4
-    fig, ax = canvas(W, H)
-    ax.text(W / 2, H - 0.35, 'The compose node (per quaternion block)', ha='center',
-            fontsize=14, weight='bold', color=INK)
+    W, H = 11.4, 11.0
+    fig, ax = canvas(W, H, scale=0.80)
+    cx = W / 2
+    ax.text(cx, H - 0.38, 'Active 4D block-gated compose node (rot_free, g₂ = 0)',
+            ha='center', fontsize=13.4, weight='bold', color=INK)
+    ax.text(cx, H - 0.80,
+            'node_product = none  ·  trim_fusion_gate = True  ·  norm_mode = layer (full-vector LayerNorm)',
+            ha='center', fontsize=9.1, color=MUTED)
 
-    box(ax, 0.9, 0.4, 3.4, 0.75, 'left child  $h_l=(s_l, v_l)$', TREE, fs=10)
-    box(ax, 6.7, 0.4, 3.4, 0.75, 'right child  $h_r=(s_r, v_r)$', TREE, fs=10)
+    box(ax, 1.0, 0.55, 3.6, 0.78, 'left child  $h_L = (s_L, v_L)$\n($n_b$ blocks of $1+3$)', TREE, fs=9.5)
+    box(ax, 6.8, 0.55, 3.6, 0.78, 'right child  $h_R = (s_R, v_R)$\n($n_b$ blocks of $1+3$)', TREE, fs=9.5)
 
-    box(ax, 0.9, 1.85, 3.4, 0.75, '$v_0 = R_L\\, v_l$,   $s_0 = s_l$', NEUTRAL, fs=10)
-    box(ax, 6.7, 1.85, 3.4, 0.75, '$v_1 = R_R\\, v_r$,   $s_1 = s_r$', NEUTRAL, fs=10)
-    arrow(ax, (2.6, 1.15), (2.6, 1.85))
-    arrow(ax, (8.4, 1.15), (8.4, 1.85))
+    box(ax, 1.0, 2.05, 3.6, 0.78,
+        "$v'_L = R_L\\,v_L$,   $s'_L = s_L$\n($R_L \\in \\mathbb{R}^{n_b\\times 3\\times 3}$)",
+        NEUTRAL, fs=9.4)
+    box(ax, 6.8, 2.05, 3.6, 0.78,
+        "$v'_R = R_R\\,v_R$,   $s'_R = s_R$\n($R_R \\in \\mathbb{R}^{n_b\\times 3\\times 3}$)",
+        NEUTRAL, fs=9.4)
+    arrow(ax, (2.8, 1.35), (2.8, 2.03))
+    arrow(ax, (8.6, 1.35), (8.6, 2.03))
 
-    box(ax, 1.6, 3.4, 7.8, 1.35,
-        'geometric (Hamilton) product\n'
-        '$(s_0,v_0)\\otimes(s_1,v_1) = (s_0 s_1 - v_0\\cdot v_1,\\;'
-        ' s_0 v_1 + s_1 v_0 + v_0\\times v_1)$',
-        TREE, fs=10)
-    arrow(ax, (2.6, 2.6), (3.2, 3.4))
-    arrow(ax, (8.4, 2.6), (7.8, 3.4))
+    # Content-dependent asymmetric gates (2 channels per block)
+    box(ax, 7.45, 3.65, 3.45, 1.05,
+        'fusion gates (2 per block)\n$(g_0, g_1) = \\sigma(W_g[h_L; h_R] + b_g)$\nno Hamilton product ($g_2 = 0$)',
+        MIX, fs=8.8)
+    line(ax, [(10.4, 0.94), (11.0, 0.94), (11.0, 4.18), (10.92, 4.18)],
+         color=MIX[1], lw=1.15, ls='--')
+    arrow(ax, (10.96, 4.18), (10.90, 4.18), color=MIX[1], lw=1.15, ls='--')
+    line(ax, [(1.0, 0.94), (0.38, 0.94), (0.38, 0.22), (11.12, 0.22), (11.12, 4.02)],
+         color=MIX[1], lw=1.15, ls='--')
+    arrow(ax, (11.12, 4.02), (10.90, 4.02), color=MIX[1], lw=1.15, ls='--')
 
-    # gates read both children
-    box(ax, 7.3, 5.45, 3.2, 0.95, 'gates\n$g=\\sigma(W[h_l;h_r]+b)$', MIX, fs=9.5)
-    line(ax, [(10.1, 0.78), (10.7, 0.78), (10.7, 5.92), (10.5, 5.92)],
-         color=MIX[1], lw=1.1, ls='--')
-    line(ax, [(0.9, 0.78), (0.4, 0.78), (0.4, 0.15), (10.85, 0.15), (10.85, 5.8)],
-         color=MIX[1], lw=1.1, ls='--')
-    arrow(ax, (10.85, 5.8), (10.5, 5.8), color=MIX[1], lw=1.1, ls='--')
+    # Gated linear fusion
+    box(ax, 0.65, 3.65, 6.15, 1.05,
+        'asymmetric gated fusion (per 4D block)\n'
+        "$f_s = g_0 s'_L + g_1 s'_R$,   $f_{\\mathrm{vec}} = g_0 v'_L + g_1 v'_R$",
+        MIX, fs=9.6)
+    arrow(ax, (2.8, 2.85), (2.8, 3.63))
+    arrow(ax, (8.6, 2.85), (5.5, 3.63))
+    arrow(ax, (7.43, 4.18), (6.82, 4.18), color=MIX[1])
 
-    box(ax, 0.6, 5.35, 6.2, 1.15,
-        'gated fusion\n$f = g_0\\,(s_0,v_0) + g_1\\,(s_1,v_1) + g_2\\,(h_0\\otimes h_1)$',
-        MIX, fs=10)
-    arrow(ax, (5.5, 4.75), (4.9, 5.35))
-    arrow(ax, (7.3, 5.92), (6.8, 5.92), color=MIX[1])
-    # identity paths
-    arrow(ax, (0.9, 2.22), (1.2, 5.35), rad=-0.35, color=MUTED, lw=1.1)
-    line(ax, [(10.1, 2.22), (10.35, 2.22), (10.35, 5.05), (6.45, 5.05)], color=MUTED, lw=1.1)
-    arrow(ax, (6.45, 5.05), (6.45, 5.35), color=MUTED, lw=1.1)
-    ax.text(0.15, 3.9, 'identity\npaths', fontsize=8.5, color=MUTED, ha='left')
+    box(ax, 2.1, 5.45, 7.2, 0.72,
+        'output per-block map:  $f_v = R_O\\,f_{\\mathrm{vec}}$   ($R_O \\in \\mathbb{R}^{n_b\\times 3\\times 3}$)',
+        NEUTRAL, fs=9.6)
+    arrow(ax, (3.72, 4.72), (4.85, 5.43))
 
-    box(ax, 2.2, 7.1, 6.6, 0.7, 'output map   $f_v \\leftarrow R_O\\, f_v$', NEUTRAL, fs=10)
-    arrow(ax, (3.7, 6.5), (4.6, 7.1))
-    box(ax, 2.2, 8.35, 6.6, 0.7,
-        'LayerNorm, then  $\\phi(x)=\\tanh x + 0.1x$', NEUTRAL, fs=10)
-    arrow(ax, (5.5, 7.8), (5.5, 8.35))
-    box(ax, 3.3, 9.6, 4.4, 0.75, 'parent  $h_{\\mathrm{parent}}$', TREE, fs=10.5,
-        weight='bold')
-    arrow(ax, (5.5, 9.05), (5.5, 9.6))
+    box(ax, 2.1, 6.75, 7.2, 0.74,
+        'LayerNorm($d$), then overflow-safe activation\n'
+        '$\\phi(z) = \\tanh(z) + 0.1z$',
+        NEUTRAL, fs=9.5)
+    arrow(ax, (cx, 6.19), (cx, 6.73))
 
-    ax.text(W / 2, 10.85,
-            '$R_L, R_R, R_O$: learned 3×3 maps per block, initialised at $I + \\mathcal{N}(0, 0.1^2)$\n'
-            'states are quaternions (even subalgebra of Cl(3)); the product is order-sensitive',
-            ha='center', fontsize=8.8, color=MUTED, linespacing=1.4)
+    box(ax, 3.3, 8.10, 4.8, 0.74,
+        'parent  $h_{\\mathrm{parent}} = [f_s, f_v]_{\\mathrm{norm,\\phi}}$',
+        TREE, fs=10.1, weight='bold')
+    arrow(ax, (cx, 7.51), (cx, 8.08))
+
+    ax.text(cx, 9.40,
+            '$R_L, R_R, R_O$ initialized at $I_3 + \\mathcal{N}(0, 0.1^2)$ (unconstrained 3×3 maps, optimized by Muon)\n'
+            'Hamilton product ($g_2$) and SO(3) parameterization were falsified and retired (Appendix B)',
+            ha='center', fontsize=8.8, color=MUTED, linespacing=1.42)
     save(fig, 'arch_node')
 
 
@@ -227,7 +299,6 @@ def span(k, j):
 
 
 def draw_tree(ax, pos, style):
-    """style(key) -> (colors, edge_color, lw)."""
     for (k, j), (x, y) in pos.items():
         if k > 0:
             for c in (2 * j, 2 * j + 1):
@@ -240,7 +311,7 @@ def draw_tree(ax, pos, style):
 
 
 def fig_fenwick():
-    W, H = 15.4, 7.6
+    W, H = 15.6, 7.6
     fig, ax = canvas(W, H)
     ax.text(W / 2, H - 0.35, 'Prefix states from Fenwick blocks: position is structure',
             ha='center', fontsize=14, weight='bold', color=INK)
@@ -255,89 +326,112 @@ def fig_fenwick():
                 color=MUTED, va='center')
     ax.text(5.0, 6.35,
             'prefix of length 7 = 111₂  →  blocks [1–4], [5–6], [7]\n'
-            'prefix state $P_7 = ([1\\text{–}4] \\circ [5\\text{–}6]) \\circ [7]$'
+            'prefix state $p_7 = ([1\\text{–}4] \\circ [5\\text{–}6]) \\circ [7]$'
             '   (∘ = the same compose node)',
             ha='center', fontsize=10, color=INK, linespacing=1.5)
 
-    # decomposition table
-    tx = 10.6
+    tx = 10.5
     ax.text(tx, 5.75, 'n', fontsize=10, weight='bold', color=INK)
-    ax.text(tx + 0.75, 5.75, 'binary', fontsize=10, weight='bold', color=INK)
-    ax.text(tx + 2.15, 5.75, 'blocks folded', fontsize=10, weight='bold', color=INK)
+    ax.text(tx + 0.72, 5.75, 'binary', fontsize=10, weight='bold', color=INK)
+    ax.text(tx + 2.10, 5.75, 'blocks folded', fontsize=10, weight='bold', color=INK)
     rows = [(5, '101', '[1–4] ∘ [5]'), (6, '110', '[1–4] ∘ [5–6]'),
             (7, '111', '[1–4] ∘ [5–6] ∘ [7]'), (8, '1000', '[1–8]  (one node)')]
     for i, (n, b, blk) in enumerate(rows):
         y = 5.1 - i * 0.62
         if n == 7:
-            box(ax, tx - 0.15, y - 0.27, 4.75, 0.54, '', HILITE, lw=1.0)
+            box(ax, tx - 0.15, y - 0.27, 4.85, 0.54, '', HILITE, lw=1.0)
         ax.text(tx, y, str(n), fontsize=10, color=INK, va='center')
-        ax.text(tx + 0.75, y, b, fontsize=10, color=INK, va='center', family='DejaVu Sans Mono')
-        ax.text(tx + 2.15, y, blk, fontsize=10, color=INK, va='center')
-    ax.text(tx - 0.15, 1.7,
-            'Every length is computed by a different\n'
-            'circuit, so position needs no encoding.\n'
-            'All T prefixes: O(T log T) composes per layer.',
-            fontsize=9.5, color=MUTED, linespacing=1.45)
+        ax.text(tx + 0.72, y, b, fontsize=10, color=INK, va='center',
+                family='DejaVu Sans Mono')
+        ax.text(tx + 2.10, y, blk, fontsize=10, color=INK, va='center')
+    ax.text(tx - 0.15, 1.65,
+            'Per prefix: ≤ ⌊log₂ n⌋ + 1 blocks.\n'
+            'Shared downsweep (active training path):\n'
+            'for $T = 2^K$: $2T - \\log_2 T - 2 = \\mathcal{O}(T)$ composes/layer\n'
+            'in $\\mathcal{O}(\\log T)$ depth (2,036 at T=1024).\n'
+            'Unshared compacted fold: 4,097 at T=1024.',
+            fontsize=8.65, color=MUTED, linespacing=1.42)
     save(fig, 'arch_fenwick')
 
 
 # --------------------------------------------------------------------------
 def fig_memory():
-    W, H = 14.2, 7.4
-    fig, ax = canvas(W, H)
-    ax.text(W / 2, H - 0.35, 'Gated holographic memory (one step, per layer)',
-            ha='center', fontsize=14, weight='bold', color=INK)
+    W, H = 15.0, 8.6
+    fig, ax = canvas(W, H, scale=0.78)
+    ax.text(W / 2, H - 0.36,
+            'Rank-32 selective-erase Gated DeltaNet + V0-lerp (one step, per layer)',
+            ha='center', fontsize=13.5, weight='bold', color=INK)
+    ax.text(W / 2, H - 0.78,
+            'H heads (round(37 d / 320)), head dim P = 32  ·  tied query qₜ = kₜ  ·  lagged write key kₜ₋₁',
+            ha='center', fontsize=9.1, color=MUTED)
 
-    box(ax, 0.5, 0.4, 2.0, 0.7, 'stream $x_{t-1}$', NEUTRAL, fs=10)
-    box(ax, 3.4, 0.4, 2.0, 0.7, 'stream $x_t$', NEUTRAL, fs=10)
+    # Frame-conditioned input
+    box(ax, 0.45, 0.62, 4.2, 0.78,
+        'frame-conditioned stream\n$u_{\\mathrm{mem},t} = \\mathrm{RMSNorm}(x_{\\mathrm{frame},t})$',
+        TREE, fs=9.0)
+    box(ax, 5.15, 0.62, 3.3, 0.78,
+        '4-tap causal DWConv\n(on projected $k, v$ channels)',
+        NEUTRAL, fs=8.8)
+    arrow(ax, (4.67, 1.01), (5.13, 1.01))
 
-    box(ax, 0.1, 1.75, 2.85, 0.95, 'unit key\n$k_{t-1}=\\mathrm{normalize}(W_k\\, x_{t-1})$', MEM, fs=8.4)
-    box(ax, 3.2, 1.75, 2.4, 0.95, 'value\n$v_t = W_v x_t$', MEM, fs=9.5)
-    arrow(ax, (1.5, 1.1), (1.5, 1.75))
-    arrow(ax, (4.4, 1.1), (4.4, 1.75))
+    # Projections (clean vertical clearance above dotted tied-query line)
+    box(ax, 0.45, 2.55, 2.85, 0.94,
+        'L₂-normalized key\n$k_t = \\tilde{k}_t / \\|\\tilde{k}_t\\|_2 \\in \\mathbb{R}^{H\\times 32}$\n(lagged $k_{t-1}$ writes)',
+        MEM, fs=8.4)
+    box(ax, 3.65, 2.55, 3.25, 0.94,
+        'value + Layer-0 V0-lerp\n$v_t \\leftarrow v_t + g_{v0} \\odot (v^{(0)}_t - v_t)$\n($\\ell \\geq 1$, low-rank gate)',
+        MEM, fs=8.4)
+    box(ax, 7.25, 2.55, 2.55, 0.94,
+        'per-head gates\n$a_t = \\sigma(W_f u_t + b_f)$\n$\\beta_t = \\sigma(W_\\beta u_t + b_\\beta) \\in (0,1)$',
+        MIX, fs=8.4)
 
-    op(ax, 2.95, 3.55, '⊗', MEM, fs=13)
-    ax.text(2.95, 3.95, 'bind', ha='center', fontsize=8.5, color=MUTED)
-    arrow(ax, (1.5, 2.7), (2.72, 3.45))
-    arrow(ax, (4.4, 2.7), (3.18, 3.45))
+    line(ax, [(6.80, 1.42), (6.80, 1.98), (1.87, 1.98), (1.87, 2.53)])
+    arrow(ax, (1.87, 2.25), (1.87, 2.53))
+    arrow(ax, (5.27, 1.98), (5.27, 2.53))
+    line(ax, [(2.55, 1.42), (2.55, 1.66), (8.52, 1.66), (8.52, 2.53)], color=MIX[1])
+    arrow(ax, (8.52, 2.25), (8.52, 2.53), color=MIX[1])
 
-    op(ax, 4.75, 3.55, '×', MIX)
-    arrow(ax, (3.21, 3.55), (4.49, 3.55))
-    box(ax, 5.95, 1.75, 2.3, 0.95, 'write gate\n$g_w=\\sigma(w^\\top x_t+b)$', MIX, fs=8.8)
-    line(ax, [(5.4, 0.75), (7.1, 0.75), (7.1, 1.75)], color=INK)
-    arrow(ax, (6.35, 2.7), (4.97, 3.4), rad=0.2, color=MIX[1])
+    # Delta-rule matrix state update box (extra horizontal padding)
+    box(ax, 0.65, 4.45, 6.45, 1.56,
+        'rank-1 delta-rule selective erasure + write\n'
+        '$S_t = a_t\\,S_{t-1}\\,(I_{32} - \\beta_t\\,k_{t-1} k_{t-1}^\\top) + \\beta_t\\,v_t k_{t-1}^\\top$\n'
+        '(generalized Householder factor; fixed state $H \\times 32 \\times 32$)',
+        MEM, fs=8.85)
+    arrow(ax, (1.87, 3.51), (2.25, 4.43))
+    arrow(ax, (5.27, 3.51), (4.40, 4.43))
+    arrow(ax, (8.52, 3.51), (6.30, 4.43), color=MIX[1], rad=-0.10)
 
-    op(ax, 6.9, 4.6, '+', MEM)
-    arrow(ax, (5.01, 3.55), (6.65, 4.5), rad=-0.15)
+    # Recurrent state loop
+    box(ax, 7.72, 4.74, 2.38, 0.98,
+        'matrix state $S_t$\n$H \\times 32 \\times 32$\n(constant in $T$)',
+        MEM, fs=9.0, weight='bold')
+    arrow(ax, (7.12, 5.23), (7.70, 5.23))
+    arrow(ax, (8.91, 5.74), (3.88, 6.03), rad=0.32, color=MEM[1], ls='--')
+    ax.text(6.65, 6.72, 'carried to $t+1$  (previous state $S_{t-1}$, no KV cache growth)',
+            fontsize=8.5, color=MEM[1], ha='center')
 
-    box(ax, 4.6, 5.55, 2.6, 0.75, '$\\lambda_t \\odot M_{t-1}$', MEM, fs=10.5)
-    arrow(ax, (6.3, 5.55), (6.85, 4.86))
-    ax.text(3.2, 5.92, 'forget gate\n$\\lambda_t=\\sigma(W_f x_t+b_f)$\nper slot', fontsize=8.6,
-            color=MUTED, ha='center', va='center', linespacing=1.3)
+    # Query readout
+    op(ax, 11.25, 5.23, '×', MEM, r=0.30, fs=13)
+    ax.text(11.25, 5.72, 'read\n$r_t = S_t k_t$', ha='center', fontsize=8.4, color=INK)
+    arrow(ax, (10.12, 5.23), (10.93, 5.23))
+    # Tied query line cleanly below middle boxes (y=2.22, well below y=2.55)
+    line(ax, [(1.87, 2.22), (11.25, 2.22), (11.25, 4.91)], color=MEM[1], ls=':', lw=1.35)
+    arrow(ax, (11.25, 4.60), (11.25, 4.91), color=MEM[1], ls=':', lw=1.35)
+    ax.text(11.08, 2.02, 'tied query $q_t = k_t$', fontsize=8.2, color=MEM[1], ha='right')
 
-    box(ax, 7.6, 4.15, 2.5, 0.9, '$M_t$\nnb quaternion slots', MEM, fs=9.2)
-    arrow(ax, (7.16, 4.6), (7.6, 4.6))
-    arrow(ax, (8.9, 5.05), (6.6, 6.3), rad=0.35, color=MEM[1], ls='--')
-    ax.text(8.95, 6.15, 'carried to $t+1$: fixed size,\nno cache growing with length',
-            fontsize=8.6, color=MEM[1], linespacing=1.3)
+    # Output norm + projection + PeriMixNorm
+    box(ax, 12.00, 4.52, 2.65, 1.42,
+        'LayerNorm($32H$)\n$\\to W_o \\to \\odot \\gamma_\\ell$\n$\\to \\mathrm{RMSNorm}_{\\mathrm{peri}}$\n(scale $1/\\sqrt{3L}$)',
+        NEUTRAL, fs=8.6)
+    arrow(ax, (11.57, 5.23), (11.98, 5.23))
+    arrow(ax, (13.32, 4.50), (13.32, 3.55))
+    ax.text(13.32, 3.42, 'residual + to\n$x_{\\mathrm{frame},t}$', ha='center', va='top',
+            fontsize=8.8, color=INK, linespacing=1.32)
 
-    op(ax, 10.8, 4.6, '⊗', MEM, fs=13)
-    ax.text(10.8, 5.0, 'unbind', ha='center', fontsize=8.5, color=MUTED)
-    arrow(ax, (10.1, 4.6), (10.54, 4.6))
-    box(ax, 9.6, 1.75, 2.4, 0.95, 'conjugate query\n$\\bar{k}_t$ of current key', MEM, fs=8.8)
-    line(ax, [(5.4, 0.6), (10.8, 0.6), (10.8, 1.75)], color=INK)
-    arrow(ax, (10.8, 2.7), (10.8, 4.34))
-
-    box(ax, 11.6, 4.15, 2.45, 0.9, 'LN → $W_o$ → $\\times\\gamma$\n($\\gamma$ zero-init)', NEUTRAL, fs=9)
-    arrow(ax, (11.06, 4.6), (11.6, 4.6))
-    arrow(ax, (12.8, 4.15), (12.8, 3.55))
-    ax.text(12.8, 3.25, 'added to the layer\'s\nprefix state', ha='center', va='top',
-            fontsize=9, color=INK, linespacing=1.3)
-
-    ax.text(W / 2, -0.15,
-            '$M_t=\\lambda_t\\odot M_{t-1}+g_w\\,(k_{t-1}\\otimes v_t)$,   read $r_t=\\gamma\\,W_o\\,'
-            '\\mathrm{LN}(\\bar{k}_t\\otimes M_t)$;   unit keys: $\\bar{k}\\otimes(k\\otimes v)=v$',
-            ha='center', fontsize=9.5, color=INK)
+    ax.text(W / 2, 0.08,
+            'Trained via fused warp-resident Triton kernel (v2: CKPT=16; Flash-OPERA v3.1: chunk-32 WY parallel scan) '
+            'and Metal SIMD shader',
+            ha='center', fontsize=8.7, color=MUTED)
     save(fig, 'arch_memory')
 
 
@@ -357,8 +451,8 @@ def fig_decode():
             '→ ≤ log₂T + 1 composes per layer', fontsize=10, color=INK, linespacing=1.45)
     ax.text(10.6, 3.65, 'existing nodes never change\n(each covers a fixed span)',
             fontsize=10, color=INK, linespacing=1.45)
-    ax.text(10.6, 1.75, 'cross-layer mixing is position-wise,\nso the next layer needs only\n'
-            'the new position\'s state', fontsize=10, color=INK, linespacing=1.45)
+    ax.text(10.6, 1.75, 'rank-32 Gated DeltaNet state\n($H \\times 32 \\times 32$ per layer) and\n'
+            'conv histories stay constant in T', fontsize=10, color=INK, linespacing=1.45)
     save(fig, 'arch_decode')
 
 

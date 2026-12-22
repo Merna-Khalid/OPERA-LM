@@ -1,0 +1,259 @@
+{
+ "meta": {
+  "d": 1024,
+  "layers": 3,
+  "variant": "v11",
+  "device": "cpu",
+  "cpu_model": "Apple M4",
+  "dtype": "float32 (bf16 column = 2-byte/element equivalent storage)",
+  "tf_pe": "rope",
+  "fast_seek": true,
+  "params": {
+   "opera": 56423867,
+   "transformer": 38321411
+  },
+  "window": 32,
+  "threads": 4,
+  "note": "random weights; state = peak elements carried between steps over window; transformer state counts filled K/V entries only"
+ },
+ "rows": {
+  "OPERA": [
+   {
+    "ctx": 256,
+    "state_numel": 507200,
+    "state_mib": 1.934814453125,
+    "state_mib_bf16": 0.9674072265625,
+    "ms_per_byte": 7.332242174015846,
+    "breakdown": {
+     "fenwick_frontier_pend": 24576,
+     "last_raw": 0,
+     "hmem_M": 362496,
+     "hmem_kprev": 11328,
+     "hmem_yhist": 90624,
+     "sconv_hist": 12288,
+     "fconv_hist": 0,
+     "sheaf_prev_prefix": 3072,
+     "bstem_hist": 2816,
+     "other": 0
+    }
+   },
+   {
+    "ctx": 512,
+    "state_numel": 510272,
+    "state_mib": 1.946533203125,
+    "state_mib_bf16": 0.9732666015625,
+    "ms_per_byte": 8.361382795555983,
+    "breakdown": {
+     "fenwick_frontier_pend": 27648,
+     "last_raw": 0,
+     "hmem_M": 362496,
+     "hmem_kprev": 11328,
+     "hmem_yhist": 90624,
+     "sconv_hist": 12288,
+     "fconv_hist": 0,
+     "sheaf_prev_prefix": 3072,
+     "bstem_hist": 2816,
+     "other": 0
+    }
+   },
+   {
+    "ctx": 1024,
+    "state_numel": 513344,
+    "state_mib": 1.958251953125,
+    "state_mib_bf16": 0.9791259765625,
+    "ms_per_byte": 8.08213667187374,
+    "breakdown": {
+     "fenwick_frontier_pend": 30720,
+     "last_raw": 0,
+     "hmem_M": 362496,
+     "hmem_kprev": 11328,
+     "hmem_yhist": 90624,
+     "sconv_hist": 12288,
+     "fconv_hist": 0,
+     "sheaf_prev_prefix": 3072,
+     "bstem_hist": 2816,
+     "other": 0
+    }
+   },
+   {
+    "ctx": 2048,
+    "state_numel": 516416,
+    "state_mib": 1.969970703125,
+    "state_mib_bf16": 0.9849853515625,
+    "ms_per_byte": 7.874024820921477,
+    "breakdown": {
+     "fenwick_frontier_pend": 33792,
+     "last_raw": 0,
+     "hmem_M": 362496,
+     "hmem_kprev": 11328,
+     "hmem_yhist": 90624,
+     "sconv_hist": 12288,
+     "fconv_hist": 0,
+     "sheaf_prev_prefix": 3072,
+     "bstem_hist": 2816,
+     "other": 0
+    }
+   },
+   {
+    "ctx": 4096,
+    "state_numel": 519488,
+    "state_mib": 1.981689453125,
+    "state_mib_bf16": 0.9908447265625,
+    "ms_per_byte": 8.375158788112458,
+    "breakdown": {
+     "fenwick_frontier_pend": 36864,
+     "last_raw": 0,
+     "hmem_M": 362496,
+     "hmem_kprev": 11328,
+     "hmem_yhist": 90624,
+     "sconv_hist": 12288,
+     "fconv_hist": 0,
+     "sheaf_prev_prefix": 3072,
+     "bstem_hist": 2816,
+     "other": 0
+    }
+   },
+   {
+    "ctx": 8192,
+    "state_numel": 522560,
+    "state_mib": 1.993408203125,
+    "state_mib_bf16": 0.9967041015625,
+    "ms_per_byte": 8.506419275363442,
+    "breakdown": {
+     "fenwick_frontier_pend": 39936,
+     "last_raw": 0,
+     "hmem_M": 362496,
+     "hmem_kprev": 11328,
+     "hmem_yhist": 90624,
+     "sconv_hist": 12288,
+     "fconv_hist": 0,
+     "sheaf_prev_prefix": 3072,
+     "bstem_hist": 2816,
+     "other": 0
+    }
+   },
+   {
+    "ctx": 16384,
+    "state_numel": 525632,
+    "state_mib": 2.005126953125,
+    "state_mib_bf16": 1.0025634765625,
+    "ms_per_byte": 9.006281259644311,
+    "breakdown": {
+     "fenwick_frontier_pend": 43008,
+     "last_raw": 0,
+     "hmem_M": 362496,
+     "hmem_kprev": 11328,
+     "hmem_yhist": 90624,
+     "sconv_hist": 12288,
+     "fconv_hist": 0,
+     "sheaf_prev_prefix": 3072,
+     "bstem_hist": 2816,
+     "other": 0
+    }
+   },
+   {
+    "ctx": 32768,
+    "state_numel": 528704,
+    "state_mib": 2.016845703125,
+    "state_mib_bf16": 1.0084228515625,
+    "ms_per_byte": 9.326580831839237,
+    "breakdown": {
+     "fenwick_frontier_pend": 46080,
+     "last_raw": 0,
+     "hmem_M": 362496,
+     "hmem_kprev": 11328,
+     "hmem_yhist": 90624,
+     "sconv_hist": 12288,
+     "fconv_hist": 0,
+     "sheaf_prev_prefix": 3072,
+     "bstem_hist": 2816,
+     "other": 0
+    }
+   },
+   {
+    "ctx": 65536,
+    "state_numel": 531776,
+    "state_mib": 2.028564453125,
+    "state_mib_bf16": 1.0142822265625,
+    "ms_per_byte": 9.562149629346095,
+    "breakdown": {
+     "fenwick_frontier_pend": 49152,
+     "last_raw": 0,
+     "hmem_M": 362496,
+     "hmem_kprev": 11328,
+     "hmem_yhist": 90624,
+     "sconv_hist": 12288,
+     "fconv_hist": 0,
+     "sheaf_prev_prefix": 3072,
+     "bstem_hist": 2816,
+     "other": 0
+    }
+   }
+  ],
+  "transformer": [
+   {
+    "ctx": 256,
+    "state_numel": 1572864,
+    "state_mib": 6.0,
+    "state_mib_bf16": 3.0,
+    "ms_per_byte": 3.185953013598919
+   },
+   {
+    "ctx": 512,
+    "state_numel": 3145728,
+    "state_mib": 12.0,
+    "state_mib_bf16": 6.0,
+    "ms_per_byte": 3.9238308527274057
+   },
+   {
+    "ctx": 1024,
+    "state_numel": 6291456,
+    "state_mib": 24.0,
+    "state_mib_bf16": 12.0,
+    "ms_per_byte": 3.1553280787193216
+   },
+   {
+    "ctx": 2048,
+    "state_numel": 12582912,
+    "state_mib": 48.0,
+    "state_mib_bf16": 24.0,
+    "ms_per_byte": 3.499413993267808
+   },
+   {
+    "ctx": 4096,
+    "state_numel": 25165824,
+    "state_mib": 96.0,
+    "state_mib_bf16": 48.0,
+    "ms_per_byte": 4.163039004197344
+   },
+   {
+    "ctx": 8192,
+    "state_numel": 50331648,
+    "state_mib": 192.0,
+    "state_mib_bf16": 96.0,
+    "ms_per_byte": 6.707727821776643
+   },
+   {
+    "ctx": 16384,
+    "state_numel": 100663296,
+    "state_mib": 384.0,
+    "state_mib_bf16": 192.0,
+    "ms_per_byte": 9.076575392100494
+   },
+   {
+    "ctx": 32768,
+    "state_numel": 201326592,
+    "state_mib": 768.0,
+    "state_mib_bf16": 384.0,
+    "ms_per_byte": 13.738661458774004
+   },
+   {
+    "ctx": 65536,
+    "state_numel": 402653184,
+    "state_mib": 1536.0,
+    "state_mib_bf16": 768.0,
+    "ms_per_byte": 23.654408811125904
+   }
+  ]
+ }
+}
