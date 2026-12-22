@@ -2,6 +2,8 @@
 
 **Scaling Attention-Free, Position-Encoding-Free Language Models via Dyadic Fenwick Trees and Associative Fast-Weight Memory**
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25514622.svg)](https://doi.org/10.5281/zenodo.25514622) **Preprint (PDF):** [Zenodo DOI 10.5281/zenodo.25514622](https://doi.org/10.5281/zenodo.25514622)
+
 **OPERA** (originally *Operadic Planar Equivariant Recursive Algebra*; retained as the system name after pre-registered ablations retired its initial $\mathrm{SO}(3)$-equivariant and Clifford-product constraints) replaces quadratic self-attention, subword tokenizers, and explicit positional encodings with two complementary position-free sequence mechanisms wired in series per layer (`sheaf_seq`):
 
 1. **4D Block-Gated Fenwick Tree + Sheaf-Inspired Causal Transport Difference:** Per-block unconstrained $3\times 3$ linear maps (`rot_free`, `node_product='none'`), asymmetric child-fusion gates, full-vector `LayerNorm(d)`, and overflow-safe $\phi(z)=\tanh(z)+0.1z$ compose prefixes via Fenwick binary-indexed decomposition. Our active top-down downsweep (`fold_impl='downsweep'`) shares intermediate prefix folds in $\mathcal{O}(T)$ total composes per layer ($2T - \log_2 T - 2$ for $T=2^K$; `2,036` at $T=1024$) and $\mathcal{O}(\log T)$ parallel depth, while autoregressive decoding (`OperaDecoder`) runs in $\mathcal{O}(L\log T)$ worst-case composes/byte ($\mathcal{O}(L)$ amortized with cached prefix folds). A sheaf-inspired causal transport difference $\delta_{\text{cob},t}=W_{\text{cob}}(x_t - p_{t-1})$ augments $W_{\text{mix}}p_t$ before conditioning the next sublayer.
@@ -635,7 +637,7 @@ writing (`docs/` contains the pre-registrations):
 
 ## Research record
 
-- **Preprint (2026):** Merna Hafez, *Position as Structure: Scaling Attention-Free, Position-Encoding-Free Language Models via Dyadic Fenwick Trees and Associative Fast-Weight Memory* (5-architecture FineWeb-Edu scaling, 16K extrapolation, no-tree control, Flash-Decoder benchmarks, and 107 references)
+- **Preprint (2026):** Merna Hafez, [*Position as Structure: Scaling Attention-Free, Position-Encoding-Free Language Models via Dyadic Fenwick Trees and Associative Fast-Weight Memory*](https://doi.org/10.5281/zenodo.25514622) (DOI: `10.5281/zenodo.25514622`; 5-architecture FineWeb-Edu scaling, 16K extrapolation, no-tree control, Flash-Decoder benchmarks, and 109 references)
 - [`docs/OPERA_v11_Position_as_Structure_Math_Guide.md`](docs/OPERA_v11_Position_as_Structure_Math_Guide.md): **self-contained mathematical & implementation study guide**
 - [`docs/OPERA_Architecture_Ledger.md`](docs/OPERA_Architecture_Ledger.md): **current experimental ledger** (Stages 0–5, `OPERA-v10`, and `OPERA-v11` `3k`/`9k` ablations & forensics)
 - [`docs/OPERA_v10_Theoretical_Revision_prereg.md`](docs/OPERA_v10_Theoretical_Revision_prereg.md) & [`docs/OPERA_v11_Bottleneck_Ablations_prereg.md`](docs/OPERA_v11_Bottleneck_Ablations_prereg.md): **v10/v11 derivations & `9k` Chinchilla showdown**
@@ -662,11 +664,13 @@ writing (`docs/` contains the pre-registrations):
 
 ```bibtex
 @article{hafez2026position,
-  author = {Hafez, Merna},
-  title  = {Position as Structure: Scaling Attention-Free, Position-Encoding-Free
-            Language Models via Dyadic Fenwick Trees and Associative Fast-Weight Memory},
-  year   = {2026},
-  url    = {https://github.com/Merna-Khalid/OPERA-LM}
+  author    = {Hafez, Merna},
+  title     = {Position as Structure: Scaling Attention-Free, Position-Encoding-Free
+               Language Models via Dyadic Fenwick Trees and Associative Fast-Weight Memory},
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.25514622},
+  url       = {https://doi.org/10.5281/zenodo.25514622}
 }
 
 @software{hafez2026opera,
