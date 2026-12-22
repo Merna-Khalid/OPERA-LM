@@ -318,15 +318,15 @@ def _encode_chat_wrap(body_bytes, question_bytes, prefix_answer_bytes, code_byte
 
 def _needle_strings(distractor_needles, code, target_key='omega'):
     if distractor_needles <= 0:
-        needle = f"\nUpdate: The secret vault passkey is {code}.\n"
-        query = "\nCheck: The secret vault passkey is "
+        needle = f"\nUpdate: The secret vault passkey is #{code}.\n"
+        query = "\nCheck: The secret vault passkey is #"
         chat_q = "What is the secret vault passkey?"
-        chat_ans = "The secret vault passkey is "
+        chat_ans = "The secret vault passkey is #"
     else:
-        needle = f"\nUpdate: The secret vault passkey for vault {target_key} is {code}.\n"
-        query = f"\nCheck: The secret vault passkey for vault {target_key} is "
+        needle = f"\nUpdate: The secret vault passkey for vault {target_key} is #{code}.\n"
+        query = f"\nCheck: The secret vault passkey for vault {target_key} is #"
         chat_q = f"What is the secret vault passkey for vault {target_key}?"
-        chat_ans = f"The secret vault passkey for vault {target_key} is "
+        chat_ans = f"The secret vault passkey for vault {target_key} is #"
     return needle, query, chat_q, chat_ans
 
 
@@ -380,7 +380,7 @@ def build_trial_pair(L, depth, docs, seed, digits=5, prompt_style='base',
         if body_budget < len(needle_b):
             raise ValueError(f"Context length L={L} too small for chat needle ({len(needle_b)} B + overhead {overhead})")
     else:
-        fewshot_b = b"Reference ticket: 4821. Confirm reference ticket: 4821.\n\n" if fewshot else b""
+        fewshot_b = b"Reference ticket: #4821. Confirm reference ticket: #4821.\n\n" if fewshot else b""
         if len(fewshot_b) + len(needle_b) + len(query_b) + digits > L:
             fewshot_b = b""
         overhead = len(fewshot_b) + len(query_b) + digits
@@ -551,6 +551,50 @@ def _parse_arm_spec(spec):
     return label, arm_part, path_part
 
 
+def format_human_label(raw_label, arm_name, params, ckpt_path=None, step=None, kind='opera'):
+    """Convert internal run slugs like fw_d1024_L11_r62_v11 into clear display labels.
+
+    Preserves explicit user-supplied labels that do not look like internal slugs.
+    """
+    import re
+    raw_s = (raw_label or '').strip()
+    is_slug = (not raw_s) or raw_s.startswith(('fw_', 'tfb_', 'tft_', 'opera_v8_'))
+    if not is_slug:
+        return raw_s
+
+    base_arm, _ = _strip_derived_suffix(arm_name or raw_s)
+    if 'gdnotree' in base_arm:
+        family = 'OPERA w/o Tree'
+    elif 'v10tok' in base_arm:
+        family = 'OPERA-BPE'
+    elif base_arm.startswith('tfb_') or (kind == 'transformer' and 'bpe' not in base_arm):
+        family = 'Transformer-Byte (RoPE)'
+    elif base_arm.startswith('tft_'):
+        family = 'Transformer-BPE (RoPE)'
+    else:
+        family = 'OPERA-Byte'
+
+    size_tag = f"{round(params / 1e6)}M" if params >= 1_000_000 else f"{params / 1e6:.1f}M"
+    ckpt_base = os.path.basename(str(ckpt_path or ''))
+    m_ms = re.search(r'opera_milestone_step(\d+)', ckpt_base)
+    m_dl = re.search(r'd(\d+)_L(\d+)', base_arm)
+    if m_ms:
+        stage_tag = f" (Milestone {round(int(m_ms.group(1)) / 1000)}k)"
+    elif (arm_name or '').endswith('_sft_polish'):
+        stage_tag = ' (Chat SFT-Polish)'
+    elif (arm_name or '').endswith(('_sft_clean', '_sft')):
+        stage_tag = ' (Chat SFT)'
+    elif (arm_name or '').endswith('_cpt'):
+        stage_tag = ' (CPT 2K)'
+    elif ckpt_base.endswith('_train_ckpt.pt') and step:
+        stage_tag = f" (Live Step {round(step / 1000)}k)"
+    elif m_dl:
+        stage_tag = f" ({m_dl.group(1)}x{m_dl.group(2)})"
+    else:
+        stage_tag = ''
+    return f"{family} {size_tag}{stage_tag}"
+
+
 def load_haystack_arm(spec, runs_dir=OUT, device='cuda', allow_mid_ckpt=True,
                       triton_v3=False):
     """Load an OPERA, derived CPT/SFT, HF-export, or Transformer arm.
@@ -566,8 +610,10 @@ def load_haystack_arm(spec, runs_dir=OUT, device='cuda', allow_mid_ckpt=True,
         from opera_lm.chat import load_model as load_hf_model
         m, cfg = load_hf_model(cand_dir, device=device)
         n_par = sum(p.numel() for p in m.parameters())
+        arm_n = os.path.basename(cand_dir.rstrip('/'))
+        disp = format_human_label(label, arm_n, n_par, ckpt_path=cand_dir, step=None, kind='opera')
         return dict(
-            label=label, arm=os.path.basename(cand_dir.rstrip('/')), model=m,
+            label=disp, arm=arm_n, model=m,
             kind='opera', default_style='chat', ckpt_path=cand_dir,
             step=None, params=n_par,
         )
@@ -581,11 +627,12 @@ def load_haystack_arm(spec, runs_dir=OUT, device='cuda', allow_mid_ckpt=True,
         from eval_position import load_transformer
         m = load_transformer(arm_part, summ[arm_part], device=device)
         n_par = sum(p.numel() for p in m.parameters())
+        cp = os.path.join(summ[arm_part]['ckpt_dir'], 'final.pt')
+        st_n = summ[arm_part].get('steps')
+        disp = format_human_label(label, arm_part, n_par, ckpt_path=cp, step=st_n, kind='transformer')
         return dict(
-            label=label, arm=arm_part, model=m, kind='transformer',
-            default_style='base',
-            ckpt_path=os.path.join(summ[arm_part]['ckpt_dir'], 'final.pt'),
-            step=summ[arm_part].get('steps'), params=n_par,
+            label=disp, arm=arm_part, model=m, kind='transformer',
+            default_style='base', ckpt_path=cp, step=st_n, params=n_par,
         )
 
     # Case 3: OPERA arm (base or derived _cpt/_sft/_sft_clean/_sft_polish)
@@ -638,8 +685,9 @@ def load_haystack_arm(spec, runs_dir=OUT, device='cuda', allow_mid_ckpt=True,
     m = m.to(device).eval()
     n_par = sum(p.numel() for p in m.parameters())
     default_style = 'chat' if derived_suf.startswith('_sft') else 'base'
+    disp = format_human_label(label, arm_part, n_par, ckpt_path=ckpt_path, step=step, kind='opera')
     return dict(
-        label=label, arm=arm_part, model=m, kind='opera',
+        label=disp, arm=arm_part, model=m, kind='opera',
         default_style=default_style, ckpt_path=ckpt_path, step=step, params=n_par,
     )
 
@@ -726,6 +774,14 @@ def _score_batch_pair(model, kind, with_ids_batch, no_ids_batch, digits,
     digit_hits = [sum(1 for a, b in zip(g, p) if a == b) / float(digits)
                   for g, p in zip(gold_cpu, pred_cpu)]
 
+    # Digit-only constrained exact match ('0'..'9', random chance = 10^-digits)
+    # By causality, constrained greedy matches all digits iff gold wins among 0..9 at every step.
+    digit_ids = torch.tensor([ord('0') + k + BYTE_OFFSET for k in range(10)],
+                             dtype=torch.long, device=device)
+    lg_w_dig = lg_w_tgt.index_select(-1, digit_ids)             # [B, digits, 10]
+    pred_dig = digit_ids[lg_w_dig.argmax(dim=-1)]               # [B, digits]
+    digit_exact = (pred_dig == gold).all(dim=1).float().cpu().tolist()
+
     def _ids_to_display(ids):
         out = []
         for x in ids:
@@ -744,6 +800,7 @@ def _score_batch_pair(model, kind, with_ids_batch, no_ids_batch, digits,
         baseline_bpb=base_bpb,
         bits_retained=bits_ret,
         exact_acc=exact,
+        digit_exact_acc=digit_exact,
         digit_acc=digit_hits,
         pred_strs=pred_strs,
     )
@@ -774,7 +831,7 @@ def eval_arm_haystack(arm_info, lengths, depths, trials, digits, docs, seed,
                 n_all.append(n_ids)
                 codes.append(code)
 
-            nb_list, bb_list, br_list, ex_list, dg_list, ps_list = [], [], [], [], [], []
+            nb_list, bb_list, br_list, ex_list, de_list, dg_list, ps_list = [], [], [], [], [], [], []
             for i in range(0, trials, b_eff):
                 res = _score_batch_pair(
                     model, kind, w_all[i:i + b_eff], n_all[i:i + b_eff],
@@ -784,6 +841,7 @@ def eval_arm_haystack(arm_info, lengths, depths, trials, digits, docs, seed,
                 bb_list.extend(res['baseline_bpb'])
                 br_list.extend(res['bits_retained'])
                 ex_list.extend(res['exact_acc'])
+                de_list.extend(res['digit_exact_acc'])
                 dg_list.extend(res['digit_acc'])
                 ps_list.extend(res['pred_strs'])
 
@@ -798,6 +856,7 @@ def eval_arm_haystack(arm_info, lengths, depths, trials, digits, docs, seed,
                 bits_retained=float(np.mean(br_list)),
                 bits_retained_pct=float(100.0 * np.mean(br_list) / max_bits),
                 exact_acc=float(100.0 * np.mean(ex_list)),
+                digit_exact_acc=float(100.0 * np.mean(de_list)),
                 digit_acc=float(100.0 * np.mean(dg_list)),
                 samples=samples,
             )
@@ -831,6 +890,9 @@ def print_scorecard(arm_res, lengths, depths, digits, train_len=1024):
     print("-" * len(hdr))
     means_ex = [np.mean([arm_res['cells'][f'{L}x{d:.2f}']['exact_acc'] for d in depths]) for L in lengths]
     print(f"{'mean':>7s} | " + " | ".join(f"{m:6.1f}%" for m in means_ex))
+    means_de = [np.mean([arm_res['cells'][f'{L}x{d:.2f}']['digit_exact_acc'] for d in depths]) for L in lengths]
+    print(f"Mean Digit-Only Exact Match (0-9 constrained, random={100.0 / (10**digits):.4f}%): "
+          + " | ".join(f"{m:5.1f}%" for m in means_de))
 
     print(f"\nBits Retained (of {max_bits:.2f} bits = {digits} digits)  [needle_bpb -> baseline_bpb]")
     print(hdr)
@@ -924,15 +986,17 @@ def plot_haystack(results, lengths, depths, digits, out_png, train_len=1024,
         step_s = f", step {r0['step']:,}" if r0.get('step') is not None else ""
         fig.suptitle(f"Needle-in-a-Haystack ({mode_tag}): {r0['label']} ({r0['params']/1e6:.1f}M{step_s})",
                      fontsize=11.5, fontweight='bold', y=0.97)
-        fig.subplots_adjust(left=0.11, right=0.93, top=0.80, bottom=0.14, wspace=0.34)
+        fig.subplots_adjust(left=0.14, right=0.93, top=0.80, bottom=0.14, wspace=0.34)
     else:
         n_arms = len(results)
-        fig = plt.figure(figsize=(max(10.5, 4.0 * n_arms), 8.2))
+        fig = plt.figure(figsize=(max(10.8, 4.2 * n_arms), 8.3))
         gs = fig.add_gridspec(2, max(2, n_arms), height_ratios=[1.15, 0.95], hspace=0.45, wspace=0.24)
         for i, ri in enumerate(results):
             ax = fig.add_subplot(gs[0, i])
             mat_ex = _matrix_for(ri, lengths, depths, 'exact_acc')
-            _draw_heatmap(ax, mat_ex, f"{ri['label']} ({ri['params']/1e6:.1f}M)", 100.0, '{:.0f}%', show_y=(i == 0))
+            h_lbl = ri['label']
+            title_s = h_lbl if ('M' in h_lbl) else f"{h_lbl} ({ri['params']/1e6:.1f}M)"
+            _draw_heatmap(ax, mat_ex, title_s, 100.0, '{:.0f}%', show_y=(i == 0))
             if i == 0:
                 ax.set_ylabel('Needle Depth', fontsize=9)
         n_cols = max(2, n_arms)
@@ -945,21 +1009,23 @@ def plot_haystack(results, lengths, depths, digits, out_png, train_len=1024,
             m_br = [np.mean([ri['cells'][f'{L}x{d:.2f}']['bits_retained'] for d in depths]) for L in lengths]
             ax_l.plot(xs, m_ex, marker='o', linewidth=2.0, label=ri['label'])
             ax_r.plot(xs, m_br, marker='o', linewidth=2.0, label=ri['label'])
+        ax_r.axhline(max_bits, color='#666666', linestyle=':', linewidth=1.3, alpha=0.8,
+                     label=f'{digits}-digit info ({max_bits:.1f}b)')
         ax_l.set_title(f'Mean Exact {digits}-Digit Match (%) vs. Length', fontsize=10, fontweight='bold')
         ax_l.set_ylabel('Exact Match (%)', fontsize=9)
         ax_l.set_ylim(-3, 103)
         ax_r.set_title(f'Mean Retained Needle Info (of {max_bits:.1f} bits)', fontsize=10, fontweight='bold')
         ax_r.set_ylabel('Bits Retained', fontsize=9)
-        for ax in (ax_l, ax_r):
+        for ax, loc in ((ax_l, 'upper right'), (ax_r, 'upper right')):
             ax.set_xticks(xs)
             ax.set_xticklabels(x_labels, fontsize=9)
             ax.set_xlabel('Context Length (bytes)', fontsize=9)
             ax.grid(True, alpha=0.3)
             if split_x is not None:
                 ax.axvline(split_x, color='#333333', linestyle='--', linewidth=1.3)
-            ax.legend(fontsize=8)
+            ax.legend(fontsize=8, loc=loc)
         fig.suptitle(f"Needle-in-a-Haystack Comparison ({mode_tag})", fontsize=12, fontweight='bold', y=0.98)
-        fig.subplots_adjust(left=0.11, right=0.96, top=0.89, bottom=0.09)
+        fig.subplots_adjust(left=0.14, right=0.96, top=0.89, bottom=0.09)
 
     out_dir = os.path.dirname(os.path.abspath(out_png))
     if out_dir:
@@ -991,9 +1057,20 @@ def _selftest():
                     )
                     assert len(w_ids) == L and len(n_ids) == L
                     assert w_ids[-digits:] == n_ids[-digits:] == _bytes_to_ids(code.encode('utf-8'))
+                    assert w_ids[-digits - 1] == ord('#') + BYTE_OFFSET
                     assert w_ids != n_ids
                     assert len(code) == digits and code.isdigit()
-    print("  (1) Exact-length & no-needle control invariants OK (base/chat, distractor=0/2)")
+    # 1b. Human-readable label formatting
+    assert format_human_label('fw_d1024_L11_r62_v11', 'fw_d1024_L11_r62_v11', 202_868_495,
+                              ckpt_path='/x/opera_v8_0_foo_train_ckpt.pt', step=570_002) == 'OPERA-Byte 203M (Live Step 570k)'
+    assert format_human_label('fw_d1024_L11_r62_v11_opera_milestone_step273668', 'fw_d1024_L11_r62_v11', 202_868_495,
+                              ckpt_path='/x/opera_milestone_step273668.pt') == 'OPERA-Byte 203M (Milestone 274k)'
+    assert format_human_label('fw_d768_L3_r20_gdnotree', 'fw_d768_L3_r20_gdnotree', 32_074_144,
+                              ckpt_path='/x/final.pt') == 'OPERA w/o Tree 32M (768x3)'
+    assert format_human_label('tfb_d1280_L3_r20_rope_qknorm', 'tfb_d1280_L3_r20_rope_qknorm', 59_698_563,
+                              ckpt_path='/x/final.pt', kind='transformer') == 'Transformer-Byte (RoPE) 60M (1280x3)'
+    assert format_human_label('My Custom Label', 'fw_d1024_L11_r62_v11', 202_868_495) == 'My Custom Label'
+    print("  (1) Exact-length, #-cue & human-label invariants OK (base/chat, distractor=0/2)")
 
     # 2. Greedy causal-shortcut parity vs. naive sequential full-forward & OperaDecoder
     torch.manual_seed(0)
